@@ -1,20 +1,24 @@
-
 import os
 import logging
 import asyncio
+import aiohttp
 
-from aiogram import Bot, Dispatcher, types
+from aiogram import Bot, Dispatcher
 from aiogram.filters import CommandStart, Command
 from aiogram.types import Message
 from dotenv import load_dotenv
-from openai import AsyncOpenAI
 
 load_dotenv()
 
-# Настройки
+# Настройки Telegram
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+
+# Настройки YandexGPT
+YANDEX_API_KEY = os.getenv("YANDEX_API_KEY")
+YANDEX_FOLDER_ID = os.getenv("YANDEX_FOLDER_ID")
+YANDEX_MODEL = os.getenv("YANDEX_MODEL", "yandexgpt-5.1")
+
+YANDEX_URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
 
 logging.basicConfig(level=logging.INFO)
 
@@ -23,8 +27,6 @@ if not BOT_TOKEN:
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-
-ai = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
 SYSTEM_PROMPT = """
 Ты — интеллектуальный помощник автомобильного сервиса Din Auto RVK.
@@ -56,6 +58,7 @@ async def start(message: Message):
         "Напишите марку автомобиля и опишите проблему."
     )
 
+
 @dp.message(Command("help"))
 async def help_command(message: Message):
     await message.answer(
@@ -67,46 +70,86 @@ async def help_command(message: Message):
         "• Симптомы неисправности"
     )
 
+
 @dp.message()
 async def handle_message(message: Message):
+
     if not message.text:
         await message.answer("Пожалуйста, отправьте текстовое сообщение.")
         return
 
-    if not ai:
+    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
         await message.answer(
             "Помощник Din Auto RVK запущен.\n"
-            "Для подключения ИИ-консультанта "
-            "необходимо настроить OPENAI_API_KEY."
+            "Для подключения ИИ необходимо настроить "
+            "YANDEX_API_KEY и YANDEX_FOLDER_ID в Railway."
         )
         return
 
     try:
-        response = await ai.chat.completions.create(
-            model=OPENAI_MODEL,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": message.text}
+        headers = {
+            "Authorization": f"Api-Key {YANDEX_API_KEY}",
+            "OpenAI-Project": YANDEX_FOLDER_ID,
+            "Content-Type": "application/json"
+        }
+
+        payload = {
+            "model": f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": SYSTEM_PROMPT
+                },
+                {
+                    "role": "user",
+                    "content": message.text
+                }
             ],
-            temperature=0.4
-        )
+            "temperature": 0.4,
+            "max_tokens": 1500
+        }
 
-        answer = response.choices[0].message.content
+        timeout = aiohttp.ClientTimeout(total=60)
 
-        await message.answer(
-            answer or "Не удалось сформировать ответ."
-        )
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                YANDEX_URL,
+                headers=headers,
+                json=payload
+            ) as response:
+
+                result = await response.json()
+
+                if response.status != 200:
+                    logging.error(
+                        "Yandex API error %s: %s",
+                        response.status,
+                        result
+                    )
+                    await message.answer(
+                        "Не удалось получить ответ от ИИ. "
+                        "Попробуйте немного позже."
+                    )
+                    return
+
+                answer = result["choices"][0]["message"]["content"]
+
+                await message.answer(
+                    answer or "Не удалось сформировать ответ."
+                )
 
     except Exception:
-        logging.exception("Ошибка обращения к OpenAI")
+        logging.exception("Ошибка обращения к YandexGPT")
         await message.answer(
             "Сервис временно недоступен. "
             "Попробуйте немного позже."
         )
 
+
 async def main():
     logging.info("Din Auto RVK запускается...")
     await dp.start_polling(bot)
 
-if __name__ == "__main__":
+
+if name == "main":
     asyncio.run(main())
