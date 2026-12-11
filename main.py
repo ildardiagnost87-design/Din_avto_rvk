@@ -2,10 +2,12 @@ import asyncio
 import logging
 import os
 import re
+import ssl
 from collections import deque
 from typing import Any
 
 import aiohttp
+import certifi
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command, CommandStart
@@ -385,7 +387,10 @@ async def main() -> None:
     global HTTP_SESSION
 
     timeout = aiohttp.ClientTimeout(total=70, connect=15)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    # Use the maintained CA bundle so outbound HTTPS verification works reliably.
+    ssl_context = ssl.create_default_context(cafile=certifi.where())
+    connector = aiohttp.TCPConnector(ssl=ssl_context)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         HTTP_SESSION = session
 
         app = web.Application(client_max_size=1024 * 1024)
