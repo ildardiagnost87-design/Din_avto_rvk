@@ -387,8 +387,11 @@ async def main() -> None:
     global HTTP_SESSION
 
     timeout = aiohttp.ClientTimeout(total=70, connect=15)
-    # Use the maintained CA bundle so outbound HTTPS verification works reliably.
+    # Trust Mozilla's standard CA bundle plus the Russian Trusted Root CA
+    # required by MAX's platform-api2.max.ru certificate chain.
     ssl_context = ssl.create_default_context(cafile=certifi.where())
+    max_root_ca = os.path.join(os.path.dirname(__file__), "russian_trusted_root_ca.pem")
+    ssl_context.load_verify_locations(cafile=max_root_ca)
     connector = aiohttp.TCPConnector(ssl=ssl_context)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         HTTP_SESSION = session
