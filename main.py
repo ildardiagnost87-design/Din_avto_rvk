@@ -77,10 +77,11 @@ def booking_prompt():
     return (
         "Для записи отправьте одним сообщением:\n"
         "• имя и телефон;\n• марку и модель автомобиля;\n"
-        "• ЖАЛОБА — что случилось с автомобилем (обязательно);\n"
+        "• опишите, что случилось с автомобилем — своими словами, в свободной форме;\n"
         "• пробег в км (если знаете);\n• VIN (необязательно).\n\n"
         "Пример:\nИмя: Иван\nТелефон: +7XXXXXXXXXX\n"
-        "Автомобиль: Lada Vesta\nЖалоба: стук спереди при проезде неровностей\nПробег: 85000 км\n\n"
+        "Автомобиль: Lada Vesta\nПроблема: стучит спереди на кочках\nПробег: 85000 км\n\n"
+        "Не нужно заполнять строго по шаблону или переписывать жалобу: отправьте сообщение как удобно. "
         "Можно указать только известные сведения. Отправляя заявку, вы подтверждаете, "
         "что указанные данные будут использованы для связи по заявке и сохранения истории "
         "обращений в Din Auto RVK. Не отправляйте лишние персональные данные."
@@ -158,7 +159,19 @@ async def init_db():
           platform TEXT NOT NULL, details TEXT NOT NULL, status TEXT DEFAULT 'new',
           created_at TIMESTAMPTZ DEFAULT NOW());
         ALTER TABLE leads ADD COLUMN IF NOT EXISTS complaint TEXT;
+        ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'не указан';
+        ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS next_service_date DATE;
+        CREATE TABLE IF NOT EXISTS work_orders(
+          id BIGSERIAL PRIMARY KEY,
+          customer_id BIGINT REFERENCES customers(id) ON DELETE CASCADE,
+          vehicle_id BIGINT REFERENCES vehicles(id) ON DELETE SET NULL,
+          work_description TEXT NOT NULL,
+          amount NUMERIC(12,2),
+          status TEXT NOT NULL DEFAULT 'выполнено',
+          next_service_date DATE,
+          created_at TIMESTAMPTZ DEFAULT NOW());
         CREATE INDEX IF NOT EXISTS leads_created_idx ON leads(created_at DESC);
+        CREATE INDEX IF NOT EXISTS work_orders_customer_idx ON work_orders(customer_id, created_at DESC);
         """)
     log.info("CRM PostgreSQL подключена, таблицы проверены.")
 
@@ -172,7 +185,8 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
     nm = re.search(r"(?:имя|меня зовут|зовут)\s*[:\-]?\s*([^\n,;]{2,60})", details, re.I)
     name = nm.group(1).strip() if nm else None
     vehicle, mileage, vin = vehicle_from(details), mileage_from(details), vin_from(details)
-    complaint = complaint_from(details)
+    # Если клиент не выделил жалобу отдельной строкой, сохраняем его сообщение как есть.
+    complaint = complaint_from(details) or details.strip()[:1000]
     try:
         async with pool.acquire() as c:
             async with c.transaction():
@@ -252,6 +266,64 @@ async def leads(message: Message):
     await message.answer("\n".join(out)[:3900])
 
 
+@dp.message(Command("addwork"))
+async def add_work(message: Message):
+    """Добавить выполненную работу: /addwork телефон | работа | сумма | статус | YYYY-MM-DD следующего ТО"""
+    if not await owner_only(message):
+        return
+    if pool is None:
+        await message.answer("PostgreSQL не подключена. Проверьте DATABASE_URL.")
+        return
+    raw = (message.text or "").partition(" ")[2].strip()
+    parts = [x.strip() for x in raw.split("|")]
+    if len(parts) < 3 or not parts[0] or not parts[1]:
+        await message.answer(
+            "Добавление выполненной работы:\n"
+            "/addwork телефон | работа | сумма | статус | дата следующего ТО\n\n"
+            "Пример:\n/addwork +79373371867 | Замена масла и фильтра | 4500 | выполнено | 2027-06-15\n\n"
+            "Сумма и дата следующего ТО необязательны. Если их нет, оставьте поле пустым: телефон | работа | | выполнено |"
+        )
+        return
+    phone = phone_from(parts[0])
+    if not phone:
+        await message.answer("Не распознал телефон. Укажите номер клиента, например +79991234567.")
+        return
+    description = parts[1][:1000]
+    amount = None
+    if len(parts) > 2 and parts[2]:
+        try:
+            amount = round(float(parts[2].replace(" ", "").replace(",", ".")), 2)
+            if amount < 0:
+                raise ValueError
+        except ValueError:
+            await message.answer("Сумма должна быть числом, например 4500 или 4500.50.")
+            return
+    status = parts[3][:80] if len(parts) > 3 and parts[3] else "выполнено"
+    next_date = None
+    if len(parts) > 4 and parts[4]:
+        try:
+            from datetime import date
+            next_date = date.fromisoformat(parts[4])
+        except ValueError:
+            await message.answer("Дата следующего ТО должна быть в формате ГГГГ-ММ-ДД, например 2027-06-15.")
+            return
+    async with pool.acquire() as c:
+        customer = await c.fetchrow("SELECT id FROM customers WHERE phone_normalized=$1", phone)
+        if not customer:
+            await message.answer("Клиент с таким телефоном не найден. Сначала сохраните его заявку через бота.")
+            return
+        vehicle = await c.fetchrow("SELECT id FROM vehicles WHERE customer_id=$1 ORDER BY id DESC LIMIT 1", customer["id"])
+        vehicle_id = vehicle["id"] if vehicle else None
+        await c.execute("""INSERT INTO work_orders(customer_id,vehicle_id,work_description,amount,status,next_service_date)
+          VALUES($1,$2,$3,$4,$5,$6)""", customer["id"], vehicle_id, description, amount, status, next_date)
+        if vehicle_id:
+            await c.execute("UPDATE vehicles SET status=$1, next_service_date=$2, updated_at=NOW() WHERE id=$3",
+                            status, next_date, vehicle_id)
+    amount_text = f"\nСтоимость: {amount:.2f} руб." if amount is not None else ""
+    date_text = f"\nСледующее ТО: {next_date.strftime('%d.%m.%Y')}" if next_date else ""
+    await message.answer(f"Запись о работе добавлена в историю клиента.{amount_text}\nСтатус: {status}{date_text}")
+
+
 @dp.message(Command("car"))
 async def car_card(message: Message):
     """Карточка клиента: /car +79991234567 или /car 12 (ID из /clients)."""
@@ -298,13 +370,18 @@ async def car_card(message: Message):
             customer["id"],
         )
         vehicles = await c.fetch(
-            "SELECT make_model, vin, mileage_km FROM vehicles "
+            "SELECT make_model, vin, mileage_km, status, next_service_date FROM vehicles "
             "WHERE customer_id=$1 ORDER BY id DESC LIMIT 10",
             customer["id"],
         )
         requests = await c.fetch(
             "SELECT id, platform, details, complaint, status, created_at FROM leads "
             "WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 15",
+            customer["id"],
+        )
+        work_rows = await c.fetch(
+            "SELECT work_description, amount, status, next_service_date, created_at "
+            "FROM work_orders WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 15",
             customer["id"],
         )
 
@@ -330,8 +407,21 @@ async def car_card(message: Message):
             out.append(f"   VIN: {v['vin'] or 'не указан'}")
             mileage = f"{v['mileage_km']} км" if v["mileage_km"] is not None else "не указан"
             out.append(f"   Пробег: {mileage}")
+            out.append(f"   Статус: {v['status'] or 'не указан'}")
+            next_to = v["next_service_date"].strftime("%d.%m.%Y") if v["next_service_date"] else "не назначено"
+            out.append(f"   Следующее ТО: {next_to}")
     else:
         out.append("Данные об автомобиле пока не сохранены.")
+
+    out.append("\nИстория выполненных работ:")
+    if work_rows:
+        for w in work_rows:
+            when = w["created_at"].astimezone().strftime("%d.%m.%Y %H:%M")
+            amount_text = f"{w['amount']:.2f} руб." if w["amount"] is not None else "стоимость не указана"
+            next_text = w["next_service_date"].strftime("%d.%m.%Y") if w["next_service_date"] else "не назначено"
+            out.append(f"• {when}: {w['work_description']}\n  Стоимость: {amount_text}\n  Статус: {w['status']}\n  Следующее ТО: {next_text}")
+    else:
+        out.append("Выполненные работы пока не внесены.")
 
     out.append("\nИстория обращений:")
     if requests:
@@ -355,9 +445,9 @@ async def clients(message: Message):
         await message.answer("PostgreSQL не подключена.")
         return
     async with pool.acquire() as c:
-        rows = await c.fetch("""SELECT c.id,c.name,c.phone,v.make_model,v.mileage_km
+        rows = await c.fetch("""SELECT c.id,c.name,c.phone,v.make_model,v.mileage_km,v.status,v.next_service_date
           FROM customers c LEFT JOIN LATERAL
-          (SELECT make_model,mileage_km FROM vehicles WHERE customer_id=c.id ORDER BY id DESC LIMIT 1) v ON TRUE
+          (SELECT make_model,mileage_km,status,next_service_date FROM vehicles WHERE customer_id=c.id ORDER BY id DESC LIMIT 1) v ON TRUE
           ORDER BY c.updated_at DESC LIMIT 15""")
     if not rows:
         await message.answer("Клиентов пока нет.")
@@ -365,7 +455,9 @@ async def clients(message: Message):
     out = ["Последние клиенты:"]
     for r in rows:
         km = f", пробег {r['mileage_km']} км" if r["mileage_km"] is not None else ""
-        out.append(f"#{r['id']} {r['name'] or 'Имя не указано'} · {r['phone']}\n{r['make_model'] or 'Авто не указано'}{km}")
+        status_text = f"\nСтатус: {r['status'] or 'не указан'}" if r["status"] else ""
+        next_text = f"\nСледующее ТО: {r['next_service_date'].strftime('%d.%m.%Y')}" if r["next_service_date"] else ""
+        out.append(f"#{r['id']} {r['name'] or 'Имя не указано'} · {r['phone']}\n{r['make_model'] or 'Авто не указано'}{km}{status_text}{next_text}")
     await message.answer("\n\n".join(out)[:3900])
 
 
@@ -465,9 +557,6 @@ async def handle_tg(message: Message):
     elif text == ADDRESS_BTN:
         await message.answer(f"Адрес: {ADDRESS}\nТелефон: {PHONE}", reply_markup=keyboard())
     elif uid in pending_tg:
-        if not complaint_from(text):
-            await message.answer("Укажите жалобу отдельной строкой, например: Жалоба: стук в подвеске. Это обязательное поле для записи.")
-            return
         if not phone_from(text):
             await message.answer("Не нашёл номер телефона. Добавьте номер в формате +7XXXXXXXXXX.")
             return
@@ -527,9 +616,6 @@ async def process_max(update: dict[str, Any]):
     elif text in {"5", ADDRESS_BTN, "Адрес"}:
         await max_send(uid, f"Адрес: {ADDRESS}\nТелефон: {PHONE}")
     elif uid in pending_max:
-        if not complaint_from(text):
-            await max_send(uid, "Укажите жалобу отдельной строкой, например: Жалоба: стук в подвеске. Это обязательное поле для записи.")
-            return
         if not phone_from(text):
             await max_send(uid, "Не нашёл номер телефона. Добавьте номер в формате +7XXXXXXXXXX.")
             return
