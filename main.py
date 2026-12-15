@@ -233,6 +233,101 @@ async def leads(message: Message):
     await message.answer("\n".join(out)[:3900])
 
 
+@dp.message(Command("car"))
+async def car_card(message: Message):
+    """Карточка клиента: /car +79991234567 или /car 12 (ID из /clients)."""
+    if not await owner_only(message):
+        return
+    if pool is None:
+        await message.answer("PostgreSQL не подключена.")
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer(
+            "Карточка клиента:\n"
+            "Укажите номер телефона или ID клиента из /clients.\n"
+            "Пример: /car +79991234567 или /car 12"
+        )
+        return
+
+    query = parts[1].strip()
+    phone = phone_from(query)
+    async with pool.acquire() as c:
+        if phone:
+            customer = await c.fetchrow(
+                "SELECT id, name, phone, created_at, updated_at "
+                "FROM customers WHERE phone_normalized=$1", phone
+            )
+        elif query.isdigit():
+            customer = await c.fetchrow(
+                "SELECT id, name, phone, created_at, updated_at "
+                "FROM customers WHERE id=$1", int(query)
+            )
+        else:
+            customer = None
+
+        if not customer:
+            await message.answer(
+                "Клиент не найден. Проверьте телефон или ID из команды /clients."
+            )
+            return
+
+        channels = await c.fetch(
+            "SELECT platform, platform_user_id, username "
+            "FROM customer_channels WHERE customer_id=$1 ORDER BY id",
+            customer["id"],
+        )
+        vehicles = await c.fetch(
+            "SELECT make_model, vin, mileage_km FROM vehicles "
+            "WHERE customer_id=$1 ORDER BY id DESC LIMIT 10",
+            customer["id"],
+        )
+        requests = await c.fetch(
+            "SELECT id, platform, details, status, created_at FROM leads "
+            "WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 15",
+            customer["id"],
+        )
+
+    created = customer["created_at"].astimezone().strftime("%d.%m.%Y")
+    updated = customer["updated_at"].astimezone().strftime("%d.%m.%Y %H:%M")
+    out = [
+        f"🚗 КАРТОЧКА КЛИЕНТА №{customer['id']}",
+        f"Имя: {customer['name'] or 'не указано'}",
+        f"Телефон: {customer['phone']}",
+        f"В CRM с: {created}",
+        f"Последнее обновление: {updated}",
+    ]
+    if channels:
+        out.append("\nКаналы связи:")
+        for ch in channels:
+            contact = f"@{ch['username']}" if ch["username"] else ch["platform_user_id"]
+            out.append(f"• {ch['platform']}: {contact}")
+
+    out.append("\nАвтомобили:")
+    if vehicles:
+        for i, v in enumerate(vehicles, 1):
+            out.append(f"{i}. {v['make_model'] or 'Марка/модель не указана'}")
+            out.append(f"   VIN: {v['vin'] or 'не указан'}")
+            mileage = f"{v['mileage_km']} км" if v["mileage_km"] is not None else "не указан"
+            out.append(f"   Пробег: {mileage}")
+    else:
+        out.append("Данные об автомобиле пока не сохранены.")
+
+    out.append("\nИстория обращений:")
+    if requests:
+        for r in requests:
+            when = r["created_at"].astimezone().strftime("%d.%m.%Y %H:%M")
+            out.append(
+                f"#{r['id']} · {when} · {r['platform']} · {r['status']}\n"
+                f"{r['details'][:500]}"
+            )
+    else:
+        out.append("Обращений пока нет.")
+
+    await message.answer("\n\n".join(out)[:3900])
+
+
 @dp.message(Command("clients"))
 async def clients(message: Message):
     if not await owner_only(message):
