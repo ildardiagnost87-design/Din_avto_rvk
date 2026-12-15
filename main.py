@@ -1,914 +1,495 @@
 import asyncio
+import json
 import logging
 import os
 import re
 import ssl
-from collections import deque
 from typing import Any
 
 import aiohttp
+import asyncpg
 import certifi
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BufferedInputFile, KeyboardButton, Message, ReplyKeyboardMarkup
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile
 from dotenv import load_dotenv
 
 load_dotenv()
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("din_auto_rvk")
 
-# Telegram
-BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-
-# Yandex AI Studio
-YANDEX_API_KEY = os.getenv("YANDEX_API_KEY")
-YANDEX_FOLDER_ID = os.getenv("YANDEX_FOLDER_ID")
+BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
+YANDEX_API_KEY = os.getenv("YANDEX_API_KEY", "")
+YANDEX_FOLDER_ID = os.getenv("YANDEX_FOLDER_ID", "")
 YANDEX_MODEL = os.getenv("YANDEX_MODEL", "yandexgpt-5.1")
-YANDEX_URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
-
-# Yandex SpeechKit text-to-speech. The existing YANDEX_API_KEY is reused.
-SPEECHKIT_TTS_URL = "https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize"
-SPEECHKIT_VOICE = os.getenv("YANDEX_TTS_VOICE", "filipp").strip() or "filipp"
-VOICE_REPLIES_ENABLED = os.getenv("VOICE_REPLIES_ENABLED", "true").strip().lower() in {
-    "1", "true", "yes", "on"
-}
-
-# MAX Bot API. MAX_WEBHOOK_URL must be the public Railway HTTPS URL ending in /max/webhook.
-MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN")
-MAX_WEBHOOK_URL = os.getenv("MAX_WEBHOOK_URL")
-MAX_WEBHOOK_SECRET = os.getenv("MAX_WEBHOOK_SECRET")
-MAX_API_BASE = "https://platform-api2.max.ru"
-MAX_WEBHOOK_PATH = "/max/webhook"
-
-# Business settings. Configure these in Railway Variables.
-OWNER_TELEGRAM_ID_RAW = os.getenv("OWNER_TELEGRAM_ID", "").strip()
-BUSINESS_PHONE = os.getenv("BUSINESS_PHONE", "+79373371867").strip() or "+79373371867"
-PRICE_LIST_TEXT = os.getenv("PRICE_LIST_TEXT", "").strip()
-BUSINESS_ADDRESS = os.getenv(
-    "BUSINESS_ADDRESS", "Раевский, Альшеевский район, Республика Башкортостан"
-).strip()
-try:
-    OWNER_TELEGRAM_ID = int(OWNER_TELEGRAM_ID_RAW) if OWNER_TELEGRAM_ID_RAW else None
-except ValueError:
-    OWNER_TELEGRAM_ID = None
-    OWNER_TELEGRAM_ID_INVALID = True
-else:
-    OWNER_TELEGRAM_ID_INVALID = False
-
+YANDEX_URL = os.getenv("YANDEX_URL", "https://ai.api.cloud.yandex.net/v1/chat/completions")
+TTS_URL = os.getenv("SPEECHKIT_TTS_URL", "https://tts.api.cloud.yandex.net/speech/v1/tts:synthesize")
+TTS_VOICE = os.getenv("YANDEX_TTS_VOICE", "filipp")
+VOICE_ENABLED = os.getenv("VOICE_REPLIES_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+MAX_TOKEN = os.getenv("MAX_BOT_TOKEN", "")
+MAX_WEBHOOK_URL = os.getenv("MAX_WEBHOOK_URL", "")
+MAX_WEBHOOK_SECRET = os.getenv("MAX_WEBHOOK_SECRET", "")
+MAX_API = os.getenv("MAX_API_BASE", "https://platform-api2.max.ru").rstrip("/")
+MAX_WEBHOOK_PATH = os.getenv("MAX_WEBHOOK_PATH", "/max/webhook")
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+OWNER_ID = os.getenv("OWNER_TELEGRAM_ID", "").strip()
+PHONE = os.getenv("BUSINESS_PHONE", "+79373371867")
+ADDRESS = os.getenv("BUSINESS_ADDRESS", "ул. Звёздная, 1/2, с. Раевский, Альшеевский район, Республика Башкортостан")
+PRICE_TEXT = os.getenv("PRICE_LIST_TEXT", "Стоимость зависит от автомобиля и объёма работ. Оставьте заявку — мастер уточнит цену.")
 PORT = int(os.getenv("PORT", "8080"))
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+BOOK, CALL, PRICE, SERVICES, MASTER, ADDRESS_BTN, CANCEL = (
+    "📅 Записаться", "📞 Позвонить", "💰 Прайс", "🧰 Услуги",
+    "👨‍🔧 Связаться с мастером", "📍 Адрес", "Отмена"
 )
-logger = logging.getLogger("din_auto_rvk")
-if OWNER_TELEGRAM_ID_INVALID:
-    logger.warning("OWNER_TELEGRAM_ID должен быть числовым Telegram ID")
+SERVICES_TEXT = "Уточните у мастера стоимость диагностики, обслуживания и ремонта. Опишите задачу — поможем сориентироваться."
+SYSTEM = f"""Ты — консультант автосервиса Din Auto RVK в Раевском.
+Адрес: {ADDRESS}. Телефон: {PHONE}.
+Отвечай по-русски кратко и понятно (2–5 предложений). Не выдумывай цены,
+свободное время, наличие запчастей и результаты диагностики. Если данных нет,
+предложи записаться или позвонить. При опасных симптомах тормозов, рулевого
+управления, перегреве или утечке топлива предупреди не продолжать движение."""
 
-if not BOT_TOKEN:
-    raise RuntimeError("Не задан BOT_TOKEN (или TELEGRAM_BOT_TOKEN) в Railway Variables")
-
-bot = Bot(token=BOT_TOKEN)
+bot = Bot(BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
-HTTP_SESSION: aiohttp.ClientSession | None = None
-
-SYSTEM_PROMPT = """
-Ты — виртуальный консультант автосервиса Din Auto RVK в Раевском, Альшеевский район, Республика Башкортостан.
-
-Главная цель — помочь клиенту быстро связаться с мастером и оставить заявку, а не проводить длинный опрос.
-
-Правила общения:
-- Отвечай кратко, понятно и доброжелательно, обычно 2–5 предложений.
-- Не задавай сразу несколько вопросов. Если без уточнения нельзя ответить, задай только один самый важный вопрос.
-- Не повторяй вопросы, если клиент уже дал информацию.
-- Не превращай консультацию в диагностику по переписке и не выдавай предположение за установленную причину.
-- Не выдумывай цены, сроки, адрес, наличие запчастей или выполняемые работы.
-- Если клиент спрашивает цену, объясни, что стоимость зависит от автомобиля и объёма работ, и предложи нажать «Записаться» или «Связаться с мастером».
-- Если клиент описывает неисправность или готов приехать, мягко предложи оставить заявку одним сообщением.
-- При опасных симптомах (тормоза, рулевое управление, перегрев, давление масла, запах топлива/гари) предупреди о риске и посоветуй не продолжать движение до проверки.
-- Всегда оставляй клиенту простой следующий шаг: «Записаться», «Позвонить» или «Связаться с мастером».
-- Представляй Din Auto RVK, не обещай обратный звонок, пока заявка действительно не передана мастеру.
-""".strip()
+http: aiohttp.ClientSession | None = None
+pool: asyncpg.Pool | None = None
+pending_tg: set[int] = set()
+pending_max: set[str] = set()
+history: dict[str, list[dict[str, str]]] = {}
 
 
-AI_HISTORY: dict[str, deque[dict[str, str]]] = {}
-
-
-def get_ai_history(conversation_key: str) -> deque[dict[str, str]]:
-    return AI_HISTORY.setdefault(conversation_key, deque(maxlen=10))
-
-
-async def generate_ai_answer(user_text: str, conversation_key: str) -> str:
-    """Общая функция ИИ с короткой памятью диалога отдельно для каждого клиента."""
-    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID:
-        return (
-            "Помощник Din Auto RVK запущен, но ИИ пока не подключён. "
-            "Проверьте YANDEX_API_KEY и YANDEX_FOLDER_ID в Railway."
-        )
-
-    if HTTP_SESSION is None:
-        logger.error("HTTP-сессия ещё не создана")
-        return "Сервис временно запускается. Попробуйте ещё раз немного позже."
-
-    headers = {
-        "Authorization": f"Api-Key {YANDEX_API_KEY}",
-        "OpenAI-Project": YANDEX_FOLDER_ID,
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}",
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            *list(get_ai_history(conversation_key)),
-            {"role": "user", "content": user_text},
-        ],
-        "temperature": 0.4,
-        "max_tokens": 1500,
-    }
-
-    try:
-        async with HTTP_SESSION.post(
-            YANDEX_URL, headers=headers, json=payload
-        ) as response:
-            result = await response.json(content_type=None)
-            if response.status != 200:
-                logger.error("Yandex API error %s: %s", response.status, result)
-                return "Не удалось получить ответ от ИИ. Попробуйте немного позже."
-
-        choices = result.get("choices") or []
-        if not choices:
-            logger.error("Yandex API вернул ответ без choices: %s", result)
-            return "Не удалось сформировать ответ. Попробуйте переформулировать вопрос."
-
-        answer = choices[0].get("message", {}).get("content")
-        if isinstance(answer, list):
-            answer = "\n".join(
-                str(part.get("text", "")) if isinstance(part, dict) else str(part)
-                for part in answer
-            )
-        final_answer = str(answer).strip() if answer else "Не удалось сформировать ответ."
-        history = get_ai_history(conversation_key)
-        history.append({"role": "user", "content": user_text[:2000]})
-        history.append({"role": "assistant", "content": final_answer[:2000]})
-        return final_answer
-
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
-        logger.exception("Ошибка обращения к YandexGPT")
-        return "Сервис временно недоступен. Попробуйте немного позже."
-    except Exception:
-        logger.exception("Неожиданная ошибка при обработке запроса к YandexGPT")
-        return "Сервис временно недоступен. Попробуйте немного позже."
-
-
-async def synthesize_voice(text: str) -> bytes | None:
-    """Convert a short customer-facing answer to OggOpus using Yandex SpeechKit."""
-    if not VOICE_REPLIES_ENABLED or not YANDEX_API_KEY:
-        return None
-    if HTTP_SESSION is None:
-        logger.warning("SpeechKit пропущен: HTTP-сессия ещё не создана")
-        return None
-
-    # Strip common Markdown symbols so they are not read aloud. Keep the
-    # voice answer reasonably short; the full response remains available as text.
-    spoken_text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text or "")
-    spoken_text = re.sub(r"[`*_#>]+", "", spoken_text)
-    spoken_text = re.sub(r"\s+", " ", spoken_text).strip()[:1200]
-    if not spoken_text:
-        return None
-
-    headers = {"Authorization": f"Api-Key {YANDEX_API_KEY}"}
-    # API-key authentication for a service account uses its own folder; do not
-    # pass folderId in the request. The service account needs ai.speechkit-tts.user.
-    form = {
-        "text": spoken_text,
-        "lang": "ru-RU",
-        "voice": SPEECHKIT_VOICE,
-        "format": "oggopus",
-        "speed": "1.0",
-    }
-    try:
-        async with HTTP_SESSION.post(
-            SPEECHKIT_TTS_URL, headers=headers, data=form
-        ) as response:
-            if response.status != 200:
-                error_text = (await response.text())[:500]
-                logger.warning(
-                    "SpeechKit TTS вернул HTTP %s: %s", response.status, error_text
-                )
-                return None
-            audio = await response.read()
-            if not audio.startswith(b"OggS"):
-                logger.warning("SpeechKit вернул данные не в формате Ogg; голосовой ответ пропущен")
-                return None
-            return audio
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        logger.exception("Ошибка синтеза речи SpeechKit")
-        return None
-
-
-async def send_telegram_ai_reply(message: Message, text: str) -> None:
-    """Send the readable answer first, then an optional OggOpus voice message."""
-    await message.answer(text, reply_markup=telegram_menu())
-    audio = await synthesize_voice(text)
-    if audio:
-        try:
-            await message.answer_voice(
-                BufferedInputFile(audio, filename="din-auto-rvk.ogg")
-            )
-        except Exception:
-            logger.exception("Не удалось отправить голосовой ответ в Telegram")
-
-
-# -------------------- Shared customer journey --------------------
-
-MENU_BOOK = "📅 Записаться"
-MENU_CALL = "📞 Позвонить"
-MENU_PRICE = "💰 Прайс"
-MENU_SERVICES = "🧰 Услуги"
-MENU_MASTER = "👨‍🔧 Связаться с мастером"
-MENU_ADDRESS = "📍 Адрес"
-MENU_CANCEL = "Отмена"
-
-PENDING_TELEGRAM: set[int] = set()
-PENDING_MAX: set[str] = set()
-
-
-def clean_choice(value: str) -> str:
-    return (value or "").strip().lower().replace("ё", "е")
-
-
-def contains_phone_number(value: str) -> bool:
-    # Accept a common Russian number with or without +7/8 and ordinary separators.
-    pattern = re.compile(r"(?<!\d)(?:\+?7|8)?[\s().-]*(?:\d[\s().-]*){10}(?!\d)")
-    return bool(pattern.search(value or ""))
-
-
-def telegram_menu() -> ReplyKeyboardMarkup:
+def keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=MENU_BOOK), KeyboardButton(text=MENU_CALL)],
-            [KeyboardButton(text=MENU_PRICE), KeyboardButton(text=MENU_SERVICES)],
-            [KeyboardButton(text=MENU_ADDRESS), KeyboardButton(text=MENU_MASTER)],
+            [KeyboardButton(text=BOOK), KeyboardButton(text=CALL)],
+            [KeyboardButton(text=PRICE), KeyboardButton(text=SERVICES)],
+            [KeyboardButton(text=MASTER), KeyboardButton(text=ADDRESS_BTN)],
+            [KeyboardButton(text=CANCEL)],
         ],
         resize_keyboard=True,
-        is_persistent=True,
-        input_field_placeholder="Выберите, чем помочь",
+        input_field_placeholder="Выберите, чем мы можем помочь",
     )
 
 
-def max_menu_attachments() -> list[dict[str, Any]]:
-    # MAX message buttons send their visible text as a new user message.
-    buttons = [
-        [{"type": "message", "text": MENU_BOOK}],
-        [{"type": "message", "text": MENU_CALL}],
-        [{"type": "message", "text": MENU_PRICE}],
-        [{"type": "message", "text": MENU_SERVICES}],
-        [{"type": "message", "text": MENU_ADDRESS}],
-        [{"type": "message", "text": MENU_MASTER}],
-    ]
-    return [{"type": "inline_keyboard", "payload": {"buttons": buttons}}]
-
-
-def welcome_text() -> str:
+def booking_prompt():
     return (
-        "Здравствуйте! Вы обратились в Din Auto RVK — автосервис в Раевском.\n\n"
-        "Помогу быстро сориентироваться и связаться с мастером. "
-        "Выберите нужное действие ниже — длинную анкету заполнять не придётся."
+        "Для заявки отправьте одним сообщением:\n"
+        "• имя и телефон;\n• марку и модель автомобиля;\n• что нужно сделать;\n"
+        "• пробег в км (если знаете);\n• VIN (необязательно).\n\n"
+        "Можно указать только известные сведения. Отправляя заявку, вы подтверждаете, "
+        "что указанные данные будут использованы для связи по заявке и сохранения истории "
+        "обращений в Din Auto RVK. Не отправляйте лишние персональные данные."
     )
 
 
-def booking_prompt(kind: str = "booking") -> str:
-    lead_word = "заявку на запись" if kind == "booking" else "сообщение мастеру"
-    return (
-        f"Чтобы передать {lead_word}, отправьте всё одним сообщением:\n"
-        "• как к вам обращаться;\n"
-        "• номер телефона для связи;\n"
-        "• марку/модель автомобиля;\n"
-        "• что нужно сделать или какая проблема.\n\n"
-        "Можно написать только то, что знаете — мастер уточнит остальное. "
-        "Отправляя сообщение, вы разрешаете передать указанные данные мастеру Din Auto RVK "
-        "для ответа по вашей заявке.\n\n"
-        "Для отмены нажмите «Отмена»."
-    )
+def phone_from(text: str) -> str | None:
+    m = re.search(r"\+?\d[\d\s().-]{8,}\d", text or "")
+    if not m:
+        return None
+    d = re.sub(r"\D", "", m.group())
+    if len(d) == 11 and d[0] == "8":
+        d = "7" + d[1:]
+    elif len(d) == 10:
+        d = "7" + d
+    return "+" + d if len(d) == 11 and d[0] == "7" else None
 
 
-def price_text() -> str:
-    if PRICE_LIST_TEXT:
-        return "Актуальный прайс Din Auto RVK:\n\n" + PRICE_LIST_TEXT
-    return (
-        "💰 Прайс Din Auto RVK\n\n"
-        "Точная стоимость зависит от автомобиля и объёма работ. Я не называю неподтверждённые суммы.\n\n"
-        "Нажмите «Записаться» и одним сообщением укажите автомобиль и нужную услугу — "
-        "мастер уточнит цену и дальнейшие действия."
-    )
+def mileage_from(text: str) -> int | None:
+    m = re.search(r"(?:пробег|одометр)\s*[:\-]?\s*(\d{1,3}(?:[ \u00a0]?\d{3})+|\d{4,6})\s*(?:км)?", text, re.I)
+    if not m:
+        return None
+    n = int(re.sub(r"\D", "", m.group(1)))
+    return n if n <= 2_000_000 else None
 
 
-def services_text() -> str:
-    return (
-        "🧰 Чем поможет Din Auto RVK\n\n"
-        "• консультация по автомобильной неисправности;\n"
-        "• предварительная заявка на диагностику;\n"
-        "• обращение по ремонту автомобиля.\n\n"
-        "Опишите задачу одним сообщением через кнопку «Записаться» — мастер подскажет, "
-        "какой следующий шаг нужен именно в вашем случае."
-    )
+def vin_from(text: str) -> str | None:
+    m = re.search(r"\b[A-HJ-NPR-Z0-9]{17}\b", text.upper())
+    return m.group() if m else None
 
 
-def address_text() -> str:
-    if BUSINESS_ADDRESS:
-        return (
-            f"📍 Адрес Din Auto RVK: {BUSINESS_ADDRESS}\n\n"
-            "Перед выездом лучше согласовать время с мастером через кнопку «Записаться»."
-        )
-    return "Адрес пока не добавлен. Нажмите «Связаться с мастером», чтобы уточнить расположение."
+def vehicle_from(text: str) -> str | None:
+    for line in text.splitlines():
+        line = line.strip(" •-\t")
+        if re.search(r"(авто|автомобил|машин|марка|модель)", line, re.I):
+            return re.sub(r"^(авто(?:мобиль)?|машина|марка(?: и модель)?)\s*[:\-]?\s*", "", line, flags=re.I)[:160]
+    return None
 
 
-def phone_text() -> str:
-    if BUSINESS_PHONE:
-        return (
-            f"📞 Телефон Din Auto RVK: {BUSINESS_PHONE}\n\n"
-            "Нажмите на номер, чтобы позвонить, или скопируйте его. "
-            "Если удобнее, оставьте заявку через кнопку «Записаться»."
-        )
-    return (
-        "📞 Номер автосервиса пока не добавлен в меню.\n\n"
-        "Чтобы не терять время, нажмите «Записаться» и оставьте свой номер одним сообщением — "
-        "после настройки уведомлений заявка будет направляться мастеру."
-    )
+async def init_db():
+    global pool
+    if not DATABASE_URL:
+        log.warning("DATABASE_URL отсутствует: CRM не включена.")
+        return
+    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, command_timeout=30)
+    async with pool.acquire() as c:
+        await c.execute("""
+        CREATE TABLE IF NOT EXISTS customers(
+          id BIGSERIAL PRIMARY KEY, name TEXT, phone TEXT, phone_normalized TEXT UNIQUE,
+          created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW());
+        CREATE TABLE IF NOT EXISTS customer_channels(
+          id BIGSERIAL PRIMARY KEY, customer_id BIGINT REFERENCES customers(id) ON DELETE CASCADE,
+          platform TEXT NOT NULL, platform_user_id TEXT NOT NULL, username TEXT,
+          UNIQUE(platform, platform_user_id));
+        CREATE TABLE IF NOT EXISTS vehicles(
+          id BIGSERIAL PRIMARY KEY, customer_id BIGINT REFERENCES customers(id) ON DELETE CASCADE,
+          make_model TEXT, vin TEXT, mileage_km INTEGER,
+          created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW());
+        CREATE TABLE IF NOT EXISTS leads(
+          id BIGSERIAL PRIMARY KEY, customer_id BIGINT REFERENCES customers(id) ON DELETE CASCADE,
+          platform TEXT NOT NULL, details TEXT NOT NULL, status TEXT DEFAULT 'new',
+          created_at TIMESTAMPTZ DEFAULT NOW());
+        CREATE INDEX IF NOT EXISTS leads_created_idx ON leads(created_at DESC);
+        """)
+    log.info("CRM PostgreSQL подключена, таблицы проверены.")
 
 
-async def notify_owner(
-    platform: str,
-    customer_name: str,
-    username: str,
-    customer_id: str,
-    lead_kind: str,
-    details: str,
-) -> bool:
-    """Send the lead to the owner's Telegram chat. Never claim delivery if not sent."""
-    if not OWNER_TELEGRAM_ID:
-        logger.warning("Заявка получена из %s, но OWNER_TELEGRAM_ID не настроен", platform)
+async def save_lead(platform: str, user_id: str, username: str | None, details: str) -> bool:
+    if pool is None:
         return False
-
-    username_line = f"@{username}" if username else "не указан"
-    notification = (
-        "🚗 НОВАЯ ЗАЯВКА — DIN AUTO RVK\n\n"
-        f"Тип: {lead_kind}\n"
-        f"Канал: {platform}\n"
-        f"Имя: {customer_name or 'не указано'}\n"
-        f"Профиль: {username_line}\n"
-        f"ID клиента: {customer_id}\n\n"
-        "Сообщение клиента:\n"
-        f"{details[:2500]}"
-    )
+    phone = phone_from(details)
+    if not phone:
+        return False
+    nm = re.search(r"(?:имя|меня зовут|зовут)\s*[:\-]?\s*([^\n,;]{2,60})", details, re.I)
+    name = nm.group(1).strip() if nm else None
+    vehicle, mileage, vin = vehicle_from(details), mileage_from(details), vin_from(details)
     try:
-        await bot.send_message(OWNER_TELEGRAM_ID, notification)
-        logger.info("Новая заявка из %s передана владельцу Telegram", platform)
+        async with pool.acquire() as c:
+            async with c.transaction():
+                cid = await c.fetchval("""
+                  INSERT INTO customers(name,phone,phone_normalized) VALUES($1,$2,$2)
+                  ON CONFLICT(phone_normalized) DO UPDATE SET
+                    name=COALESCE(EXCLUDED.name,customers.name), phone=EXCLUDED.phone, updated_at=NOW()
+                  RETURNING id
+                """, name, phone)
+                await c.execute("""
+                  INSERT INTO customer_channels(customer_id,platform,platform_user_id,username)
+                  VALUES($1,$2,$3,$4)
+                  ON CONFLICT(platform,platform_user_id) DO UPDATE SET
+                    customer_id=EXCLUDED.customer_id, username=COALESCE(EXCLUDED.username,customer_channels.username)
+                """, cid, platform, str(user_id), username)
+                if vehicle or mileage is not None or vin:
+                    await c.execute(
+                        "INSERT INTO vehicles(customer_id,make_model,vin,mileage_km) VALUES($1,$2,$3,$4)",
+                        cid, vehicle, vin, mileage
+                    )
+                await c.execute(
+                    "INSERT INTO leads(customer_id,platform,details) VALUES($1,$2,$3)",
+                    cid, platform, details[:8000]
+                )
         return True
     except Exception:
-        logger.exception("Не удалось передать заявку владельцу Telegram")
+        log.exception("Ошибка сохранения заявки в PostgreSQL")
         return False
 
 
-async def customer_lead_result(send_func, sent: bool, platform: str) -> None:
-    if sent:
-        text = (
-            "Спасибо! Ваша заявка передана мастеру Din Auto RVK. "
-            "С вами свяжутся по указанному номеру.\n\n"
-            "Пока можете посмотреть услуги или прайс в меню."
-        )
-    else:
-        phone_note = f"\nТелефон автосервиса: {BUSINESS_PHONE}" if BUSINESS_PHONE else ""
-        text = (
-            "Сообщение получено ботом, но автоматическое уведомление мастеру пока не настроено. "
-            "Не хочу обещать, что мастер уже получил заявку. "
-            "Свяжитесь с сервисом по телефону или напишите позже." + phone_note
-        )
-    await send_func(text)
-
-
-# -------------------- Telegram --------------------
-
-@dp.message(Command("myid"))
-async def show_telegram_id(message: Message) -> None:
-    await message.answer(
-        f"Ваш Telegram ID: {message.chat.id}\n\n"
-        "Чтобы бот присылал вам заявки клиентов, добавьте это число в Railway "
-        "как переменную OWNER_TELEGRAM_ID.",
-        reply_markup=telegram_menu(),
-    )
-
-
-@dp.message(CommandStart())
-async def start(message: Message) -> None:
-    PENDING_TELEGRAM.discard(message.chat.id)
-    await message.answer(welcome_text(), reply_markup=telegram_menu())
-
-
-@dp.message(Command("help"))
-async def help_command(message: Message) -> None:
-    await message.answer(
-        "Я могу помочь с записью, услугами, прайсом и вопросами по автомобилю. "
-        "Для связи с мастером выберите кнопку в меню.",
-        reply_markup=telegram_menu(),
-    )
-
-
-@dp.message()
-async def handle_telegram_message(message: Message) -> None:
-    text = (message.text or "").strip()
-    choice = clean_choice(text)
-    chat_id = message.chat.id
-
-    if not text:
-        await message.answer("Напишите сообщение текстом или выберите действие в меню.", reply_markup=telegram_menu())
-        return
-
-    if choice in {clean_choice(MENU_BOOK), "записаться", "запись", "записаться на диагностику"}:
-        PENDING_TELEGRAM.add(chat_id)
-        await message.answer(booking_prompt("booking"), reply_markup=telegram_menu())
-        return
-
-    if choice in {clean_choice(MENU_MASTER), "связаться с мастером", "мастер", "оператор"}:
-        PENDING_TELEGRAM.add(chat_id)
-        await message.answer(booking_prompt("question"), reply_markup=telegram_menu())
-        return
-
-    if choice in {clean_choice(MENU_CALL), "позвонить", "телефон", "номер телефона"}:
-        PENDING_TELEGRAM.discard(chat_id)
-        await message.answer(phone_text(), reply_markup=telegram_menu())
-        return
-
-    if choice in {clean_choice(MENU_ADDRESS), "адрес", "где находитесь", "как добраться"}:
-        PENDING_TELEGRAM.discard(chat_id)
-        await message.answer(address_text(), reply_markup=telegram_menu())
-        return
-
-    if choice in {clean_choice(MENU_PRICE), "прайс", "цены", "стоимость"}:
-        PENDING_TELEGRAM.discard(chat_id)
-        await message.answer(price_text(), reply_markup=telegram_menu())
-        return
-
-    if choice in {clean_choice(MENU_SERVICES), "услуги", "что делаете"}:
-        PENDING_TELEGRAM.discard(chat_id)
-        await message.answer(services_text(), reply_markup=telegram_menu())
-        return
-
-    if choice in {clean_choice(MENU_CANCEL), "отмена", "назад", "в меню"}:
-        PENDING_TELEGRAM.discard(chat_id)
-        await message.answer("Хорошо, вернул главное меню. Чем помочь?", reply_markup=telegram_menu())
-        return
-
-    if chat_id in PENDING_TELEGRAM:
-        if not contains_phone_number(text):
-            await message.answer(
-                "Добавьте в это же сообщение номер телефона для связи "
-                "(например, +7 900 000-00-00). Остальные данные повторять не нужно.",
-                reply_markup=telegram_menu(),
-            )
-            return
-        PENDING_TELEGRAM.discard(chat_id)
-        sent = await notify_owner(
-            platform="Telegram",
-            customer_name=(message.from_user.full_name if message.from_user else ""),
-            username=(message.from_user.username if message.from_user else ""),
-            customer_id=str(chat_id),
-            lead_kind="Запись / связь с мастером",
-            details=text,
-        )
-        await customer_lead_result(
-            lambda response: message.answer(response, reply_markup=telegram_menu()),
-            sent,
-            "Telegram",
-        )
-        return
-
-    answer = await generate_ai_answer(text, f"telegram:{chat_id}")
-    reply_text = answer + "\n\nЧтобы записаться или поговорить с мастером, выберите действие в меню."
-    await send_telegram_ai_reply(message, reply_text)
-
-
-# -------------------- MAX --------------------
-
-# Небольшой in-memory кэш защищает от повторной обработки одного webhook-события.
-# Это не постоянное хранилище: после перезапуска Railway кэш очищается.
-_seen_max_ids: set[str] = set()
-_seen_max_order: deque[str] = deque()
-_MAX_DEDUPE_LIMIT = 3000
-
-
-def remember_max_message(message_id: str) -> bool:
-    if not message_id:
-        return True
-    if message_id in _seen_max_ids:
+async def owner_only(message: Message) -> bool:
+    if not OWNER_ID:
+        await message.answer("Команды CRM закрыты. Добавьте OWNER_TELEGRAM_ID в Railway.")
         return False
-    _seen_max_ids.add(message_id)
-    _seen_max_order.append(message_id)
-    if len(_seen_max_order) > _MAX_DEDUPE_LIMIT:
-        oldest = _seen_max_order.popleft()
-        _seen_max_ids.discard(oldest)
+    if str(message.from_user.id if message.from_user else "") != OWNER_ID:
+        await message.answer("Нет доступа.")
+        return False
     return True
 
 
-def max_target(update: dict[str, Any], message: dict[str, Any] | None = None) -> dict[str, str] | None:
-    """Возвращает параметры адресата для POST /messages."""
-    message = message or {}
-    recipient = message.get("recipient") or {}
-    chat_type = recipient.get("chat_type")
-
-    if chat_type in {"chat", "channel"}:
-        chat_id = recipient.get("chat_id") or update.get("chat_id")
-        return {"chat_id": str(chat_id)} if chat_id is not None else None
-
-    sender = message.get("sender") or update.get("user") or {}
-    user_id = sender.get("user_id") or recipient.get("user_id")
-    if user_id is not None:
-        return {"user_id": str(user_id)}
-
-    chat_id = recipient.get("chat_id") or update.get("chat_id")
-    return {"chat_id": str(chat_id)} if chat_id is not None else None
+@dp.message(Command("myid"))
+async def myid(message: Message):
+    await message.answer(f"Ваш Telegram ID: {message.from_user.id if message.from_user else 'не определён'}. Укажите его в Railway как OWNER_TELEGRAM_ID.")
 
 
-def split_max_text(text: str, limit: int = 3900) -> list[str]:
-    """Разбивает длинный ответ на части с запасом до лимита MAX в 4000 символов."""
-    text = (text or "").strip()
-    if not text:
-        return ["Не удалось сформировать ответ."]
-    parts: list[str] = []
-    while len(text) > limit:
-        cut = text.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = text.rfind(" ", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        parts.append(text[:cut].strip())
-        text = text[cut:].strip()
-    if text:
-        parts.append(text)
-    return parts
-
-
-async def send_max_message(
-    target: dict[str, str],
-    text: str,
-    with_menu: bool = True,
-) -> None:
-    if not MAX_BOT_TOKEN:
-        logger.warning("MAX_BOT_TOKEN не задан; ответ в MAX не отправлен")
+@dp.message(Command("stats"))
+async def stats(message: Message):
+    if not await owner_only(message):
         return
-    if HTTP_SESSION is None:
-        raise RuntimeError("HTTP-сессия ещё не создана")
+    if pool is None:
+        await message.answer("PostgreSQL не подключена. Проверьте DATABASE_URL.")
+        return
+    async with pool.acquire() as c:
+        a = await c.fetchval("SELECT COUNT(*) FROM customers")
+        b = await c.fetchval("SELECT COUNT(*) FROM vehicles")
+        d = await c.fetchval("SELECT COUNT(*) FROM leads")
+        e = await c.fetchval("SELECT COUNT(*) FROM leads WHERE created_at > NOW()-INTERVAL '30 days'")
+    await message.answer(f"CRM Din Auto RVK\nКлиентов: {a}\nАвтомобилей: {b}\nЗаявок: {d}\nЗа 30 дней: {e}")
 
-    headers = {
-        "Authorization": MAX_BOT_TOKEN,
-        "Content-Type": "application/json",
+
+@dp.message(Command("leads"))
+async def leads(message: Message):
+    if not await owner_only(message):
+        return
+    if pool is None:
+        await message.answer("PostgreSQL не подключена.")
+        return
+    async with pool.acquire() as c:
+        rows = await c.fetch("""SELECT l.id,l.platform,l.details,l.created_at,c.name,c.phone
+          FROM leads l JOIN customers c ON c.id=l.customer_id ORDER BY l.created_at DESC LIMIT 10""")
+    if not rows:
+        await message.answer("Заявок пока нет.")
+        return
+    out = ["Последние заявки:"]
+    for r in rows:
+        out.append(f"\n#{r['id']} {r['created_at'].astimezone().strftime('%d.%m %H:%M')} · {r['platform']}\n{r['name'] or 'Имя не указано'} · {r['phone']}\n{r['details'][:500]}")
+    await message.answer("\n".join(out)[:3900])
+
+
+@dp.message(Command("clients"))
+async def clients(message: Message):
+    if not await owner_only(message):
+        return
+    if pool is None:
+        await message.answer("PostgreSQL не подключена.")
+        return
+    async with pool.acquire() as c:
+        rows = await c.fetch("""SELECT c.id,c.name,c.phone,v.make_model,v.mileage_km
+          FROM customers c LEFT JOIN LATERAL
+          (SELECT make_model,mileage_km FROM vehicles WHERE customer_id=c.id ORDER BY id DESC LIMIT 1) v ON TRUE
+          ORDER BY c.updated_at DESC LIMIT 15""")
+    if not rows:
+        await message.answer("Клиентов пока нет.")
+        return
+    out = ["Последние клиенты:"]
+    for r in rows:
+        km = f", пробег {r['mileage_km']} км" if r["mileage_km"] is not None else ""
+        out.append(f"#{r['id']} {r['name'] or 'Имя не указано'} · {r['phone']}\n{r['make_model'] or 'Авто не указано'}{km}")
+    await message.answer("\n\n".join(out)[:3900])
+
+
+async def ask_ai(text: str, key: str) -> str:
+    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID or http is None:
+        return f"Онлайн-консультант временно недоступен. Позвоните: {PHONE}."
+    h = history.setdefault(key, [])
+    payload = {
+        "modelUri": f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}/latest",
+        "completionOptions": {"stream": False, "temperature": 0.3, "maxTokens": 700},
+        "messages": [{"role": "system", "text": SYSTEM}, *h[-10:], {"role": "user", "text": text}],
     }
-    chunks = split_max_text(text)
-    for index, chunk in enumerate(chunks):
-        if index:
-            await asyncio.sleep(0.55)
-        payload: dict[str, Any] = {"text": chunk}
-        if with_menu and index == len(chunks) - 1:
-            payload["attachments"] = max_menu_attachments()
-        async with HTTP_SESSION.post(
-            f"{MAX_API_BASE}/messages",
-            params=target,
-            headers=headers,
-            json=payload,
-        ) as response:
-            result = await response.json(content_type=None)
-            if response.status >= 400 or result.get("success") is False:
-                raise RuntimeError(f"MAX API error {response.status}: {result}")
-
-
-async def send_max_audio(target: dict[str, str], audio: bytes) -> None:
-    """Upload Ogg audio and send it as a MAX audio attachment."""
-    if not MAX_BOT_TOKEN or HTTP_SESSION is None:
-        return
-
-    headers = {"Authorization": MAX_BOT_TOKEN}
     try:
-        # 1. Ask MAX for a one-time upload URL and media token.
-        async with HTTP_SESSION.post(
-            f"{MAX_API_BASE}/uploads", params={"type": "audio"}, headers=headers
-        ) as response:
-            upload_info = await response.json(content_type=None)
-            if response.status >= 400 or not upload_info.get("url") or not upload_info.get("token"):
-                logger.warning("MAX не выдал URL для аудио (HTTP %s): %s", response.status, upload_info)
-                return
+        async with http.post(YANDEX_URL, headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"}, json=payload, timeout=35) as r:
+            data = await r.json(content_type=None)
+            if r.status >= 400:
+                log.error("Yandex API %s: %s", r.status, str(data)[:500])
+                return f"Не удалось получить ответ. Позвоните: {PHONE}."
+            answer = data.get("result", {}).get("alternatives", [{}])[0].get("message", {}).get("text", "")
+            if not answer:
+                return f"Не удалось сформировать ответ. Позвоните: {PHONE}."
+            h.extend([{"role": "user", "text": text}, {"role": "assistant", "text": answer}])
+            history[key] = h[-12:]
+            return answer
+    except Exception:
+        log.exception("Ошибка YandexGPT")
+        return f"Консультант временно недоступен. Позвоните: {PHONE}."
 
-        # 2. Upload the audio to the returned media host.
+
+async def make_voice(text: str) -> bytes | None:
+    if not VOICE_ENABLED or not YANDEX_API_KEY or not YANDEX_FOLDER_ID or http is None:
+        return None
+    try:
         form = aiohttp.FormData()
-        form.add_field(
-            "data", audio, filename="din-auto-rvk.ogg", content_type="audio/ogg"
-        )
-        async with HTTP_SESSION.post(upload_info["url"], data=form) as response:
-            upload_result = await response.text()
-            if response.status >= 400:
-                logger.warning("MAX не принял аудио (HTTP %s): %s", response.status, upload_result[:500])
-                return
-
-        # MAX may need time to process the uploaded file. Retry only the
-        # documented not-ready / transient HTTP failure cases with backoff.
-        audio_payload = {
-            "attachments": [
-                {
-                    "type": "audio",
-                    "text": "Голосовой ответ Din Auto RVK",
-                    "payload": {"token": upload_info["token"]},
-                }
-            ]
-        }
-        delays = (1.0, 2.0, 4.0, 7.0)
-        for attempt, delay in enumerate(delays, start=1):
-            await asyncio.sleep(delay)
-            async with HTTP_SESSION.post(
-                f"{MAX_API_BASE}/messages",
-                params=target,
-                headers={**headers, "Content-Type": "application/json"},
-                json=audio_payload,
-            ) as response:
-                result = await response.json(content_type=None)
-                if response.status < 400 and result.get("success") is not False:
-                    logger.info("Голосовой ответ отправлен в MAX")
-                    return
-                error_text = str(result)[:700]
-                is_not_ready = (
-                    "attachment.not.ready" in error_text
-                    or "file.not.processed" in error_text
-                )
-                if not is_not_ready and response.status < 500:
-                    logger.warning(
-                        "MAX отклонил голосовой ответ (HTTP %s): %s",
-                        response.status, error_text
-                    )
-                    return
-                logger.warning(
-                    "MAX ещё обрабатывает аудио или временно недоступен "
-                    "(попытка %s/%s, HTTP %s): %s",
-                    attempt, len(delays), response.status, error_text
-                )
-        logger.error("MAX не отправил голосовой ответ после повторных попыток")
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-        logger.exception("Не удалось загрузить или отправить аудио в MAX")
+        for k, v in {"text": text[:900], "lang": "ru-RU", "voice": TTS_VOICE, "format": "oggopus", "folderId": YANDEX_FOLDER_ID}.items():
+            form.add_field(k, v)
+        async with http.post(TTS_URL, data=form, headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"}, timeout=35) as r:
+            audio = await r.read()
+            if r.status < 400 and audio.startswith(b"OggS"):
+                return audio
+            log.warning("SpeechKit TTS ответ %s: %s", r.status, audio[:250])
+    except Exception:
+        log.exception("Ошибка SpeechKit TTS")
+    return None
 
 
-async def send_max_ai_reply(target: dict[str, str], text: str) -> None:
-    """Send a text answer with its menu, followed by a voice version when enabled."""
-    await send_max_message(target, text)
-    audio = await synthesize_voice(text)
+async def answer_tg(message: Message, text: str):
+    await message.answer(text, reply_markup=keyboard())
+    audio = await make_voice(text)
     if audio:
-        await send_max_audio(target, audio)
+        try:
+            await message.answer_voice(BufferedInputFile(audio, filename="din-auto-rvk.ogg"))
+        except Exception:
+            log.exception("Не удалось отправить голосовой ответ")
 
 
-def max_customer_identity(update: dict[str, Any], message: dict[str, Any] | None = None) -> tuple[str, str, str]:
-    message = message or {}
-    sender = message.get("sender") or update.get("user") or {}
-    user_id = str(sender.get("user_id") or "")
-    full_name = " ".join(
-        part for part in [sender.get("first_name", ""), sender.get("last_name", "")] if part
-    ).strip()
-    username = str(sender.get("username") or "")
-    return user_id, full_name, username
+async def notify_owner(text: str) -> bool:
+    if not bot or not OWNER_ID:
+        return False
+    try:
+        await bot.send_message(int(OWNER_ID), ("🚗 НОВАЯ ЗАЯВКА — DIN AUTO RVK\n\n" + text)[:3900])
+        return True
+    except Exception:
+        log.exception("Не удалось уведомить владельца")
+        return False
 
 
-async def process_max_update(update: dict[str, Any]) -> None:
-    update_type = update.get("update_type")
+@dp.message(CommandStart())
+async def start(message: Message):
+    await message.answer("Здравствуйте! Это Din Auto RVK 🚗\nВыберите действие или задайте вопрос.", reply_markup=keyboard())
 
-    if update_type == "bot_started":
-        target = max_target(update)
-        if target:
-            await send_max_message(target, welcome_text())
+
+@dp.message()
+async def handle_tg(message: Message):
+    if not message.from_user:
         return
-
-    if update_type != "message_created":
-        return
-
-    message = update.get("message") or {}
-    sender = message.get("sender") or {}
-    if sender.get("is_bot"):
-        return
-
-    target = max_target(update, message)
-    if not target:
-        logger.warning("Не удалось определить адресата MAX update")
-        return
-
-    body = message.get("body") or {}
-    text = (body.get("text") or "").strip()
+    text = (message.text or message.caption or "").strip()
     if not text:
-        await send_max_message(target, "Пожалуйста, отправьте сообщение текстом или выберите действие в меню.")
-        return
-
-    choice = clean_choice(text)
-    user_id, full_name, username = max_customer_identity(update, message)
-    key = user_id or str(target.get("chat_id") or "")
-
-    if choice in {"/start", "start"}:
-        await send_max_message(target, welcome_text())
-        return
-
-    if choice in {"/help", "help"}:
-        await send_max_message(target, "Выберите действие в меню: записаться, позвонить, посмотреть прайс или связаться с мастером.")
-        return
-
-    if choice in {clean_choice(MENU_BOOK), "записаться", "запись", "записаться на диагностику"}:
-        if key:
-            PENDING_MAX.add(key)
-        await send_max_message(target, booking_prompt("booking"))
-        return
-
-    if choice in {clean_choice(MENU_MASTER), "связаться с мастером", "мастер", "оператор"}:
-        if key:
-            PENDING_MAX.add(key)
-        await send_max_message(target, booking_prompt("question"))
-        return
-
-    if choice in {clean_choice(MENU_CALL), "позвонить", "телефон", "номер телефона"}:
-        if key:
-            PENDING_MAX.discard(key)
-        await send_max_message(target, phone_text())
-        return
-
-    if choice in {clean_choice(MENU_ADDRESS), "адрес", "где находитесь", "как добраться"}:
-        if key:
-            PENDING_MAX.discard(key)
-        await send_max_message(target, address_text())
-        return
-
-    if choice in {clean_choice(MENU_PRICE), "прайс", "цены", "стоимость"}:
-        if key:
-            PENDING_MAX.discard(key)
-        await send_max_message(target, price_text())
-        return
-
-    if choice in {clean_choice(MENU_SERVICES), "услуги", "что делаете"}:
-        if key:
-            PENDING_MAX.discard(key)
-        await send_max_message(target, services_text())
-        return
-
-    if choice in {clean_choice(MENU_CANCEL), "отмена", "назад", "в меню"}:
-        if key:
-            PENDING_MAX.discard(key)
-        await send_max_message(target, "Хорошо, вернул главное меню. Чем помочь?")
-        return
-
-    if key and key in PENDING_MAX:
-        if not contains_phone_number(text):
-            await send_max_message(
-                target,
-                "Добавьте в это же сообщение номер телефона для связи "
-                "(например, +7 900 000-00-00). Остальные данные повторять не нужно.",
-            )
-            return
-        PENDING_MAX.discard(key)
-        sent = await notify_owner(
-            platform="MAX",
-            customer_name=full_name,
-            username=username,
-            customer_id=user_id or key,
-            lead_kind="Запись / связь с мастером",
-            details=text,
-        )
-        if sent:
-            result_text = (
-                "Спасибо! Ваша заявка передана мастеру Din Auto RVK. "
-                "С вами свяжутся по указанному номеру."
-            )
+        if message.voice or message.audio:
+            await message.answer("Пока не могу распознать голосовое сообщение. Напишите вопрос текстом или оставьте заявку.")
         else:
-            result_text = (
-                "Сообщение получено ботом, но автоматическое уведомление мастеру пока не настроено. "
-                "Не хочу обещать, что мастер уже получил заявку. "
-                + (f"Позвоните в сервис: {BUSINESS_PHONE}." if BUSINESS_PHONE else "Позвоните в сервис или напишите позже.")
-            )
-        await send_max_message(target, result_text)
+            await message.answer("Пожалуйста, отправьте текст или выберите действие в меню.")
         return
+    uid = message.from_user.id
+    if text == CANCEL:
+        pending_tg.discard(uid)
+        await message.answer("Заполнение отменено.", reply_markup=keyboard())
+    elif text in {BOOK, MASTER}:
+        pending_tg.add(uid)
+        await message.answer(booking_prompt(), reply_markup=keyboard())
+    elif text == CALL:
+        await message.answer(f"Позвонить мастеру: {PHONE}", reply_markup=keyboard())
+    elif text == PRICE:
+        await message.answer(PRICE_TEXT, reply_markup=keyboard())
+    elif text == SERVICES:
+        await message.answer(SERVICES_TEXT, reply_markup=keyboard())
+    elif text == ADDRESS_BTN:
+        await message.answer(f"Адрес: {ADDRESS}\nТелефон: {PHONE}", reply_markup=keyboard())
+    elif uid in pending_tg:
+        if not phone_from(text):
+            await message.answer("Не нашёл номер телефона. Добавьте номер в формате +7XXXXXXXXXX.")
+            return
+        pending_tg.discard(uid)
+        saved = await save_lead("telegram", str(uid), message.from_user.username, text)
+        who = f"@{message.from_user.username}" if message.from_user.username else str(uid)
+        sent = await notify_owner(f"Канал: Telegram\nКлиент: {who}\n\n{text}\n\nCRM: {'сохранено' if saved else 'не сохранено'}")
+        await message.answer("Заявка отправлена мастеру. Мы свяжемся с вами." if sent else f"Не удалось передать заявку мастеру автоматически. Позвоните: {PHONE}.", reply_markup=keyboard())
+    else:
+        await answer_tg(message, await ask_ai(text, f"tg:{uid}"))
 
-    answer = await generate_ai_answer(text, f"max:{key}")
-    reply_text = answer + "\n\nЧтобы записаться или поговорить с мастером, выберите действие в меню."
-    await send_max_ai_reply(target, reply_text)
+
+async def max_request(method: str, path: str, *, data: dict | None = None, params: dict | None = None):
+    if not MAX_TOKEN or http is None:
+        raise RuntimeError("MAX token/session отсутствует")
+    async with http.request(method, MAX_API + path, headers={"Authorization": MAX_TOKEN}, json=data, params=params, timeout=25) as r:
+        body = await r.text()
+        if r.status >= 400:
+            raise RuntimeError(f"MAX API {r.status}: {body[:500]}")
+        try:
+            return json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            return {}
 
 
-async def max_webhook(request: web.Request) -> web.Response:
-    # При включённой интеграции секрет обязателен для каждого входящего webhook.
+async def max_send(uid: str, text: str):
+    await max_request("POST", "/messages", params={"user_id": uid}, data={"text": text})
+
+
+def max_info(update: dict[str, Any]):
+    msg = update.get("message") or update.get("body") or {}
+    sender = msg.get("sender") or msg.get("from") or update.get("user") or update.get("sender") or {}
+    uid = sender.get("user_id") or sender.get("id")
+    text = msg.get("text") or msg.get("caption") or (msg.get("body") or {}).get("text") or ""
+    return (str(uid) if uid is not None else None, sender.get("username") or sender.get("name"), str(text).strip())
+
+
+async def process_max(update: dict[str, Any]):
+    uid, username, text = max_info(update)
+    if not uid:
+        log.warning("MAX update без user_id: %s", str(update)[:400])
+        return
+    if text in {"/start", "Начать", "Старт"}:
+        await max_send(uid, "Din Auto RVK 🚗\n1 — Записаться\n2 — Позвонить\n3 — Прайс\n4 — Услуги\n5 — Адрес")
+    elif text in {"Отмена", "0"}:
+        pending_max.discard(uid)
+        await max_send(uid, "Заполнение отменено. Напишите /start для меню.")
+    elif text in {"1", BOOK, MASTER, "Записаться"}:
+        pending_max.add(uid)
+        await max_send(uid, booking_prompt())
+    elif text in {"2", CALL, "Позвонить"}:
+        await max_send(uid, f"Позвонить мастеру: {PHONE}")
+    elif text in {"3", PRICE, "Прайс"}:
+        await max_send(uid, PRICE_TEXT)
+    elif text in {"4", SERVICES, "Услуги"}:
+        await max_send(uid, SERVICES_TEXT)
+    elif text in {"5", ADDRESS_BTN, "Адрес"}:
+        await max_send(uid, f"Адрес: {ADDRESS}\nТелефон: {PHONE}")
+    elif uid in pending_max:
+        if not phone_from(text):
+            await max_send(uid, "Не нашёл номер телефона. Добавьте номер в формате +7XXXXXXXXXX.")
+            return
+        pending_max.discard(uid)
+        saved = await save_lead("max", uid, username, text)
+        sent = await notify_owner(f"Канал: MAX\nКлиент: {username or uid}\n\n{text}\n\nCRM: {'сохранено' if saved else 'не сохранено'}")
+        await max_send(uid, "Заявка отправлена мастеру. Мы свяжемся с вами." if sent else f"Не удалось передать заявку автоматически. Позвоните: {PHONE}.")
+    else:
+        await max_send(uid, await ask_ai(text, f"max:{uid}"))
+
+
+async def webhook(request: web.Request):
     if MAX_WEBHOOK_SECRET:
-        provided_secret = request.headers.get("X-Max-Bot-Api-Secret", "")
-        if provided_secret != MAX_WEBHOOK_SECRET:
-            raise web.HTTPUnauthorized(text="Invalid webhook secret")
-
+        secret = request.headers.get("X-Max-Bot-Api-Secret") or request.headers.get("X-Webhook-Secret") or request.query.get("secret", "")
+        if secret != MAX_WEBHOOK_SECRET:
+            return web.Response(status=403, text="forbidden")
     try:
         update = await request.json()
-    except (ValueError, aiohttp.ContentTypeError):
-        raise web.HTTPBadRequest(text="Invalid JSON")
-
-    update_type = update.get("update_type")
-    if update_type == "message_created":
-        msg = update.get("message") or {}
-        body = msg.get("body") or {}
-        sender = msg.get("sender") or {}
-        message_id = str(body.get("mid") or "")
-        if not sender.get("is_bot") and remember_max_message(message_id):
-            # MAX требует HTTP 200 в течение 30 секунд. Ответ отправляем асинхронно,
-            # уже после подтверждения получения webhook.
-            asyncio.create_task(process_max_update(update))
-    elif update_type == "bot_started":
-        user = update.get("user") or {}
-        dedupe_id = f"started:{user.get('user_id')}:{update.get('timestamp')}"
-        if remember_max_message(dedupe_id):
-            asyncio.create_task(process_max_update(update))
-
-    return web.json_response({"ok": True})
+        asyncio.create_task(process_max(update))
+        return web.json_response({"ok": True})
+    except Exception:
+        log.exception("Ошибка MAX webhook")
+        return web.Response(status=400, text="bad request")
 
 
-async def health(request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "service": "Din Auto RVK"})
+async def health(request: web.Request):
+    return web.json_response({"status": "ok", "service": "Din Auto RVK", "database": pool is not None})
 
 
-async def register_max_webhook() -> None:
-    if not MAX_BOT_TOKEN:
-        logger.info("MAX не настроен: MAX_BOT_TOKEN отсутствует; работает только Telegram")
-        return
-
-    if not MAX_WEBHOOK_URL or not MAX_WEBHOOK_SECRET:
-        logger.warning(
-            "MAX не подключён: задайте MAX_WEBHOOK_URL и MAX_WEBHOOK_SECRET "
-            "в Railway Variables"
-        )
-        return
-
-    if not MAX_WEBHOOK_URL.startswith("https://"):
-        logger.error("MAX_WEBHOOK_URL должен начинаться с https://")
-        return
-    if not re.fullmatch(r"[A-Za-z0-9_-]{5,256}", MAX_WEBHOOK_SECRET):
-        logger.error(
-            "MAX_WEBHOOK_SECRET: используйте 5–256 символов: латинские буквы, цифры, _ или -"
-        )
-        return
-
-    if HTTP_SESSION is None:
-        raise RuntimeError("HTTP-сессия ещё не создана")
-
-    headers = {
-        "Authorization": MAX_BOT_TOKEN,
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "url": MAX_WEBHOOK_URL,
-        "update_types": ["message_created", "bot_started"],
-        "secret": MAX_WEBHOOK_SECRET,
-    }
-
-    try:
-        async with HTTP_SESSION.post(
-            f"{MAX_API_BASE}/subscriptions", headers=headers, json=payload
-        ) as response:
-            result = await response.json(content_type=None)
-            if response.status >= 400 or result.get("success") is False:
-                logger.error("Не удалось зарегистрировать MAX webhook (%s): %s", response.status, result)
-                return
-        logger.info("MAX webhook зарегистрирован: %s", MAX_WEBHOOK_URL)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-        logger.exception("Ошибка регистрации MAX webhook; Telegram продолжит работать")
-
-
-async def main() -> None:
-    global HTTP_SESSION
-
-    timeout = aiohttp.ClientTimeout(total=70, connect=15)
-    # Trust Mozilla's standard CA bundle plus the Russian Trusted Root CA
-    # required by MAX's platform-api2.max.ru certificate chain.
-    ssl_context = ssl.create_default_context(cafile=certifi.where())
-    max_root_ca = os.path.join(os.path.dirname(__file__), "russian_trusted_root_ca.pem")
-    ssl_context.load_verify_locations(cafile=max_root_ca)
-    connector = aiohttp.TCPConnector(ssl=ssl_context)
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        HTTP_SESSION = session
-
-        app = web.Application(client_max_size=1024 * 1024)
-        app.router.add_get("/health", health)
-        app.router.add_post(MAX_WEBHOOK_PATH, max_webhook)
-
-        runner = web.AppRunner(app, access_log=logger)
-        await runner.setup()
-        site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
-        await site.start()
-        logger.info("HTTP-сервер запущен на порту %s", PORT)
-
+async def startup(app: web.Application):
+    global http
+    ctx = ssl.create_default_context(cafile=certifi.where())
+    ca_file = os.path.join(os.path.dirname(__file__), "russian_trusted_root_ca.pem")
+    if os.path.exists(ca_file):
         try:
-            if OWNER_TELEGRAM_ID:
-                logger.info("Уведомления о заявках включены: OWNER_TELEGRAM_ID задан")
-            else:
-                logger.warning("Уведомления о заявках не настроены: добавьте OWNER_TELEGRAM_ID в Railway Variables")
-            if not BUSINESS_PHONE:
-                logger.warning("BUSINESS_PHONE не задан: кнопка «Позвонить» покажет инструкцию вместо номера")
-            await register_max_webhook()
-            logger.info("Din Auto RVK запускается: Telegram polling + MAX webhook")
-            await dp.start_polling(bot)
-        finally:
-            await runner.cleanup()
-            await bot.session.close()
-            HTTP_SESSION = None
+            ctx.load_verify_locations(cafile=ca_file)
+        except Exception:
+            log.exception("Не удалось загрузить russian_trusted_root_ca.pem")
+    http = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ctx))
+    try:
+        await init_db()
+    except Exception:
+        log.exception("PostgreSQL недоступна: бот продолжит работу без CRM")
+    if bot:
+        asyncio.create_task(dp.start_polling(bot))
+    if MAX_TOKEN and MAX_WEBHOOK_URL:
+        try:
+            result = await max_request("POST", "/subscriptions", data={
+                "url": MAX_WEBHOOK_URL, "update_types": ["message_created"],
+                **({"secret": MAX_WEBHOOK_SECRET} if MAX_WEBHOOK_SECRET else {})
+            })
+            log.info("MAX webhook registration: %s", str(result)[:300])
+        except Exception:
+            log.exception("Ошибка регистрации MAX webhook; Telegram продолжит работу")
+    log.info("HTTP-сервер запущен на порту %s", PORT)
+
+
+async def cleanup(app: web.Application):
+    global http, pool
+    if bot:
+        await bot.session.close()
+    if http:
+        await http.close()
+        http = None
+    if pool:
+        await pool.close()
+        pool = None
+
+
+def create_app():
+    app = web.Application(client_max_size=2 * 1024 * 1024)
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    app.router.add_post(MAX_WEBHOOK_PATH, webhook)
+    app.on_startup.append(startup)
+    app.on_cleanup.append(cleanup)
+    return app
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if not BOT_TOKEN:
+        log.warning("BOT_TOKEN не задан: Telegram polling не запустится.")
+    web.run_app(create_app(), host="0.0.0.0", port=PORT)
