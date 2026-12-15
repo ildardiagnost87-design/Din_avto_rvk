@@ -75,9 +75,12 @@ def keyboard():
 
 def booking_prompt():
     return (
-        "Для заявки отправьте одним сообщением:\n"
-        "• имя и телефон;\n• марку и модель автомобиля;\n• что нужно сделать;\n"
+        "Для записи отправьте одним сообщением:\n"
+        "• имя и телефон;\n• марку и модель автомобиля;\n"
+        "• ЖАЛОБА — что случилось с автомобилем (обязательно);\n"
         "• пробег в км (если знаете);\n• VIN (необязательно).\n\n"
+        "Пример:\nИмя: Иван\nТелефон: +7XXXXXXXXXX\n"
+        "Автомобиль: Lada Vesta\nЖалоба: стук спереди при проезде неровностей\nПробег: 85000 км\n\n"
         "Можно указать только известные сведения. Отправляя заявку, вы подтверждаете, "
         "что указанные данные будут использованы для связи по заявке и сохранения истории "
         "обращений в Din Auto RVK. Не отправляйте лишние персональные данные."
@@ -102,6 +105,20 @@ def mileage_from(text: str) -> int | None:
         return None
     n = int(re.sub(r"\D", "", m.group(1)))
     return n if n <= 2_000_000 else None
+
+
+def complaint_from(text: str) -> str | None:
+    """Извлекает отдельное поле жалобы из заявки клиента."""
+    patterns = [
+        r"(?:жалоба(?:\s+клиента)?|проблема|неисправность|что\s+случилось|что\s+беспокоит|суть\s+обращения)\s*[:\-]\s*([^\n]+)",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, text or "", re.I)
+        if m:
+            value = m.group(1).strip(" .;,")
+            if value and len(value) >= 3:
+                return value[:1000]
+    return None
 
 
 def vin_from(text: str) -> str | None:
@@ -140,6 +157,7 @@ async def init_db():
           id BIGSERIAL PRIMARY KEY, customer_id BIGINT REFERENCES customers(id) ON DELETE CASCADE,
           platform TEXT NOT NULL, details TEXT NOT NULL, status TEXT DEFAULT 'new',
           created_at TIMESTAMPTZ DEFAULT NOW());
+        ALTER TABLE leads ADD COLUMN IF NOT EXISTS complaint TEXT;
         CREATE INDEX IF NOT EXISTS leads_created_idx ON leads(created_at DESC);
         """)
     log.info("CRM PostgreSQL подключена, таблицы проверены.")
@@ -154,6 +172,7 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
     nm = re.search(r"(?:имя|меня зовут|зовут)\s*[:\-]?\s*([^\n,;]{2,60})", details, re.I)
     name = nm.group(1).strip() if nm else None
     vehicle, mileage, vin = vehicle_from(details), mileage_from(details), vin_from(details)
+    complaint = complaint_from(details)
     try:
         async with pool.acquire() as c:
             async with c.transaction():
@@ -175,8 +194,8 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
                         cid, vehicle, vin, mileage
                     )
                 await c.execute(
-                    "INSERT INTO leads(customer_id,platform,details) VALUES($1,$2,$3)",
-                    cid, platform, details[:8000]
+                    "INSERT INTO leads(customer_id,platform,details,complaint) VALUES($1,$2,$3,$4)",
+                    cid, platform, details[:8000], complaint
                 )
         return True
     except Exception:
@@ -284,7 +303,7 @@ async def car_card(message: Message):
             customer["id"],
         )
         requests = await c.fetch(
-            "SELECT id, platform, details, status, created_at FROM leads "
+            "SELECT id, platform, details, complaint, status, created_at FROM leads "
             "WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 15",
             customer["id"],
         )
@@ -320,7 +339,7 @@ async def car_card(message: Message):
             when = r["created_at"].astimezone().strftime("%d.%m.%Y %H:%M")
             out.append(
                 f"#{r['id']} · {when} · {r['platform']} · {r['status']}\n"
-                f"{r['details'][:500]}"
+                f"Жалоба: {r['complaint'] or 'не указана'}\n{r['details'][:500]}"
             )
     else:
         out.append("Обращений пока нет.")
@@ -446,6 +465,9 @@ async def handle_tg(message: Message):
     elif text == ADDRESS_BTN:
         await message.answer(f"Адрес: {ADDRESS}\nТелефон: {PHONE}", reply_markup=keyboard())
     elif uid in pending_tg:
+        if not complaint_from(text):
+            await message.answer("Укажите жалобу отдельной строкой, например: Жалоба: стук в подвеске. Это обязательное поле для записи.")
+            return
         if not phone_from(text):
             await message.answer("Не нашёл номер телефона. Добавьте номер в формате +7XXXXXXXXXX.")
             return
@@ -505,6 +527,9 @@ async def process_max(update: dict[str, Any]):
     elif text in {"5", ADDRESS_BTN, "Адрес"}:
         await max_send(uid, f"Адрес: {ADDRESS}\nТелефон: {PHONE}")
     elif uid in pending_max:
+        if not complaint_from(text):
+            await max_send(uid, "Укажите жалобу отдельной строкой, например: Жалоба: стук в подвеске. Это обязательное поле для записи.")
+            return
         if not phone_from(text):
             await max_send(uid, "Не нашёл номер телефона. Добавьте номер в формате +7XXXXXXXXXX.")
             return
