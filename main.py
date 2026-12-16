@@ -555,19 +555,55 @@ async def ask_ai(text: str, key: str) -> str:
     if not YANDEX_API_KEY or not YANDEX_FOLDER_ID or http is None:
         return f"Онлайн-консультант временно недоступен. Позвоните: {PHONE}."
     h = history.setdefault(key, [])
+    # OpenAI-compatible Chat Completions API: model/messages use the OpenAI schema.
+    configured_model = YANDEX_MODEL.strip().rstrip("/")
+    if configured_model.startswith("gpt://"):
+        model_uri = configured_model.removesuffix("/latest")
+    else:
+        # Older Railway values may contain /latest; the current API example uses an explicit model URI.
+        configured_model = configured_model.removesuffix("/latest")
+        model_uri = f"gpt://{YANDEX_FOLDER_ID}/{configured_model}"
+
+    messages = [{"role": "system", "content": SYSTEM}]
+    for item in h[-10:]:
+        role = item.get("role", "user")
+        content = item.get("content") or item.get("text") or ""
+        if content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": text})
+
     payload = {
-        "modelUri": f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}/latest",
-        "completionOptions": {"stream": False, "temperature": 0.3, "maxTokens": 700},
-        "messages": [{"role": "system", "text": SYSTEM}, *h[-10:], {"role": "user", "text": text}],
+        "model": model_uri,
+        "messages": messages,
+        "max_tokens": 700,
+        "temperature": 0.3,
+        "stream": False,
     }
     try:
-        async with http.post(YANDEX_URL, headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"}, json=payload, timeout=35) as r:
+        async with http.post(
+            YANDEX_URL,
+            headers={
+                "Authorization": f"Api-Key {YANDEX_API_KEY}",
+                "OpenAI-Project": YANDEX_FOLDER_ID,
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=35,
+        ) as r:
             data = await r.json(content_type=None)
             if r.status >= 400:
                 log.error("Yandex API %s: %s", r.status, str(data)[:500])
                 return f"Не удалось получить ответ. Позвоните: {PHONE}."
-            answer = data.get("result", {}).get("alternatives", [{}])[0].get("message", {}).get("text", "")
+            answer = (
+                data.get("choices", [{}])[0]
+                .get("message", {})
+                .get("content", "")
+            )
+            # Backward-compatible fallback in case an older endpoint response is returned.
             if not answer:
+                answer = data.get("result", {}).get("alternatives", [{}])[0].get("message", {}).get("text", "")
+            if not answer:
+                log.error("Yandex API returned an empty answer: %s", str(data)[:500])
                 return f"Не удалось сформировать ответ. Позвоните: {PHONE}."
             h.extend([{"role": "user", "text": text}, {"role": "assistant", "text": answer}])
             history[key] = h[-12:]
