@@ -43,7 +43,15 @@ DATABASE_URL = os.getenv("DATABASE_URL", "")
 OWNER_ID = os.getenv("OWNER_TELEGRAM_ID", "").strip()
 PHONE = os.getenv("BUSINESS_PHONE", "+79373371867")
 ADDRESS = os.getenv("BUSINESS_ADDRESS", "ул. Звёздная, 1/2, с. Раевский, Альшеевский район, Республика Башкортостан")
-PRICE_TEXT = os.getenv("PRICE_LIST_TEXT", "Стоимость зависит от автомобиля и объёма работ. Оставьте заявку — мастер уточнит цену.")
+PRICE_TEXT = """ПРАЙС DIN AUTO RVK
+
+Развал-схождение — 2 000 руб.
+Компьютерная диагностика — 1 500 руб.
+Чип-тюнинг (переход на Euro 2) — от 3 000 руб.
+EGR / DPF off на дизельных автомобилях — от 10 000 руб.
+
+Другие работы обговариваются индивидуально.
+Для уточнения стоимости и записи свяжитесь с мастером."""
 PORT = int(os.getenv("PORT", "8080"))
 
 BOOK, CALL, PRICE, SERVICES, MASTER, ADDRESS_BTN, CANCEL = (
@@ -53,10 +61,17 @@ BOOK, CALL, PRICE, SERVICES, MASTER, ADDRESS_BTN, CANCEL = (
 SERVICES_TEXT = "Уточните у мастера стоимость диагностики, обслуживания и ремонта. Опишите задачу — поможем сориентироваться."
 SYSTEM = f"""Ты — консультант автосервиса Din Auto RVK в Раевском.
 Адрес: {ADDRESS}. Телефон: {PHONE}.
-Отвечай по-русски кратко и понятно (2–5 предложений). Не выдумывай цены,
-свободное время, наличие запчастей и результаты диагностики. Если данных нет,
-предложи записаться или позвонить. При опасных симптомах тормозов, рулевого
-управления, перегреве или утечке топлива предупреди не продолжать движение."""
+Известные цены:
+- Развал-схождение — 2 000 рублей.
+- Компьютерная диагностика — 1 500 рублей.
+- Чип-тюнинг (переход на Euro 2) — от 3 000 рублей.
+- EGR / DPF off на дизельных автомобилях — от 10 000 рублей.
+Другие работы обговариваются индивидуально.
+Отвечай по-русски кратко и понятно (2–5 предложений). Называй только указанные цены,
+не придумывай стоимость других работ, свободное время, наличие запчастей и результаты
+диагностики. Если цены на нужную работу нет, предложи записаться или позвонить.
+При опасных симптомах тормозов, рулевого управления, перегреве или утечке топлива
+предупреди не продолжать движение."""
 
 bot = Bot(BOT_TOKEN) if BOT_TOKEN else None
 dp = Dispatcher()
@@ -730,14 +745,15 @@ async def make_voice(text: str, audio_format: str = "oggopus") -> bytes | None:
     return None
 
 
-async def answer_tg(message: Message, text: str):
-    await message.answer(text, reply_markup=keyboard())
+async def answer_tg(message: Message, text: str, *, with_menu: bool = True):
+    """Отправляет клиенту текстовый и голосовой ответ Telegram."""
+    await message.answer(text, reply_markup=keyboard() if with_menu else None)
     audio = await make_voice(text)
     if audio:
         try:
             await message.answer_voice(BufferedInputFile(audio, filename="din-auto-rvk.ogg"))
         except Exception:
-            log.exception("Не удалось отправить голосовой ответ")
+            log.exception("Не удалось отправить голосовой ответ Telegram")
 
 
 async def max_send_voice(uid: str, audio: bytes) -> bool:
@@ -786,7 +802,7 @@ async def notify_owner(text: str) -> bool:
 
 @dp.message(CommandStart())
 async def start(message: Message):
-    await message.answer("Здравствуйте! Это Din Auto RVK 🚗\nВыберите действие или задайте вопрос.", reply_markup=keyboard())
+    await answer_tg(message, "Здравствуйте! Это Din Auto RVK 🚗\nВыберите действие или задайте вопрос.")
 
 
 @dp.message()
@@ -796,7 +812,7 @@ async def handle_tg(message: Message):
     text = (message.text or message.caption or "").strip()
     if not text and message.voice:
         if message.voice.duration > 30 or (message.voice.file_size and message.voice.file_size > 1024 * 1024):
-            await message.answer("Голосовое сообщение должно быть не длиннее 30 секунд и не больше 1 МБ. Можно отправить его частями или написать текстом.")
+            await answer_tg(message, "Голосовое сообщение должно быть не длиннее 30 секунд и не больше 1 МБ. Можно отправить его частями или написать текстом.")
             return
         await message.answer("🎧 Получил голосовое сообщение. Распознаю речь…")
         try:
@@ -807,11 +823,11 @@ async def handle_tg(message: Message):
             log.exception("Не удалось получить голосовое сообщение Telegram")
             text = ""
         if not text:
-            await message.answer("Не получилось разобрать голосовое сообщение. Попробуйте ещё раз или отправьте текстом.", reply_markup=keyboard())
+            await answer_tg(message, "Не получилось разобрать голосовое сообщение. Попробуйте ещё раз или отправьте текстом.")
             return
         await message.answer(f"📝 Я распознал: {text}")
     if not text:
-        await message.answer("Пожалуйста, отправьте текст или выберите действие в меню.", reply_markup=keyboard())
+        await answer_tg(message, "Пожалуйста, отправьте текст или выберите действие в меню.")
         return
 
     uid = message.from_user.id
@@ -819,20 +835,20 @@ async def handle_tg(message: Message):
         pending_tg.discard(uid)
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
-        await message.answer("Заполнение отменено.", reply_markup=keyboard())
+        await answer_tg(message, "Заполнение отменено.")
     elif text in {BOOK, MASTER}:
         pending_tg.add(uid)
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
-        await message.answer(booking_prompt(), reply_markup=keyboard())
+        await answer_tg(message, booking_prompt())
     elif text == CALL:
-        await message.answer(f"Позвонить мастеру: {PHONE}", reply_markup=keyboard())
+        await answer_tg(message, f"Позвонить мастеру: {PHONE}")
     elif text == PRICE:
-        await message.answer(PRICE_TEXT, reply_markup=keyboard())
+        await answer_tg(message, PRICE_TEXT)
     elif text == SERVICES:
-        await message.answer(SERVICES_TEXT, reply_markup=keyboard())
+        await answer_tg(message, SERVICES_TEXT)
     elif text == ADDRESS_BTN:
-        await message.answer(f"Адрес: {ADDRESS}\nТелефон: {PHONE}", reply_markup=keyboard())
+        await answer_tg(message, f"Адрес: {ADDRESS}\nТелефон: {PHONE}")
     elif uid in pending_tg:
         draft = draft_tg.get(uid, "")
         phone = phone_from(text) or draft_phone_tg.get(uid)
@@ -843,19 +859,19 @@ async def handle_tg(message: Message):
             draft = draft_tg[uid]
         elif not draft and phone and not complaint:
             draft_phone_tg[uid] = phone
-            await message.answer("Номер сохранил. Теперь опишите, что случилось с автомобилем — своими словами.", reply_markup=keyboard())
+            await answer_tg(message, "Номер сохранил. Теперь опишите, что случилось с автомобилем — своими словами.")
             return
         elif not draft:
-            await message.answer("Опишите, что случилось с автомобилем. Можно своими словами, переписывать по шаблону не нужно.", reply_markup=keyboard())
+            await answer_tg(message, "Опишите, что случилось с автомобилем. Можно своими словами, переписывать по шаблону не нужно.")
             return
         elif complaint and not phone:
             # Сохраняем дополнительные сведения клиента, пока ждём номер.
             draft_tg[uid] = f"{draft}\n{text.strip()}"
-            await message.answer("Описание дополнил. Для завершения заявки отправьте номер телефона в формате +7XXXXXXXXXX.", reply_markup=keyboard())
+            await answer_tg(message, "Описание дополнил. Для завершения заявки отправьте номер телефона в формате +7XXXXXXXXXX.")
             return
 
         if not phone:
-            await message.answer("Описание сохранил. Для завершения заявки нужен номер телефона: +7XXXXXXXXXX.", reply_markup=keyboard())
+            await answer_tg(message, "Описание сохранил. Для завершения заявки нужен номер телефона: +7XXXXXXXXXX.")
             return
 
         final_details = draft
@@ -867,7 +883,7 @@ async def handle_tg(message: Message):
         saved = await save_lead("telegram", str(uid), message.from_user.username, final_details)
         who = f"@{message.from_user.username}" if message.from_user.username else str(uid)
         sent = await notify_owner(f"Канал: Telegram\nКлиент: {who}\n\n{final_details}\n\nCRM: {'сохранено' if saved else 'не сохранено'}")
-        await message.answer("Заявка передана мастеру. Мы свяжемся с вами." if sent else f"Не удалось передать заявку мастеру автоматически. Позвоните: {PHONE}.", reply_markup=keyboard())
+        await answer_tg(message, "Заявка передана мастеру. Мы свяжемся с вами." if sent else f"Не удалось передать заявку мастеру автоматически. Позвоните: {PHONE}.")
     else:
         await answer_tg(message, await ask_ai(text, f"tg:{uid}"))
 
@@ -898,10 +914,15 @@ def max_keyboard(booking: bool = False) -> list[dict[str, Any]]:
 
 
 async def max_send(uid: str, text: str, *, booking: bool = False, with_menu: bool = True):
+    """Отправляет в MAX текстовый ответ и следом его голосовую версию."""
     data: dict[str, Any] = {"text": text}
     if with_menu:
         data["attachments"] = max_keyboard(booking=booking)
     await max_request("POST", "/messages", params={"user_id": uid}, data=data)
+
+    audio = await make_voice(text, "mp3")
+    if audio:
+        await max_send_voice(uid, audio)
 
 
 def max_info(update: dict[str, Any]):
@@ -1029,9 +1050,6 @@ async def process_max(update: dict[str, Any]):
         answer = await ask_ai(text, f"max:{uid}")
         visible_answer = f"📝 Распознал: {text}\n\n{answer}" if recognized_from_audio else answer
         await max_send(uid, visible_answer)
-        audio_reply = await make_voice(answer, "mp3")
-        if audio_reply:
-            await max_send_voice(uid, audio_reply)
 
 
 async def webhook(request: web.Request):
