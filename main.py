@@ -249,6 +249,25 @@ def label_booking_reply(text: str, step: str) -> str:
     return value
 
 
+def is_booking_intent(text: str) -> bool:
+    """Detect natural-language booking requests, including SpeechKit transcripts."""
+    value = re.sub(r"\s+", " ", (text or "").lower().replace("ё", "е")).strip(" .,!?:;\n\t")
+    if not value:
+        return False
+    if re.search(r"\b(?:не хочу|не надо|не записывай|отменить запись|отмена)\b", value):
+        return False
+    patterns = (
+        r"\bзапис(?:аться|ать|ываюсь|ывайте)\b",
+        r"\bзапиш(?:и|ите|усь|емся)\b",
+        r"\bзапись\s+(?:на|к|ко)\b",
+        r"\b(?:оформить|сделать)\s+(?:мне\s+)?запись\b",
+        r"\bнужна\s+(?:мне\s+)?запись\b",
+        r"\bможно\s+(?:мне\s+)?записаться\b",
+        r"\bхочу\s+(?:на|к|ко)\s+(?:диагностик|ремонт|развал|мастер|прием|чип)\w*\b",
+    )
+    return any(re.search(pattern, value) for pattern in patterns)
+
+
 def missing_booking_field(details: str) -> str | None:
     """Возвращает первое обязательное поле, которого не хватает в заявке."""
     if not complaint_from(details):
@@ -1478,7 +1497,8 @@ async def handle_tg(message: Message):
         draft_phone_tg.pop(uid, None)
         booking_step_tg.pop(uid, None)
         await answer_tg(message, "Заполнение отменено.")
-    elif text in {BOOK, MASTER}:
+    elif text in {BOOK, MASTER} or is_booking_intent(text):
+        log.info("Telegram booking flow started: user_id=%s, voice=%s", uid, bool(message.voice))
         pending_tg.add(uid)
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
@@ -1509,24 +1529,37 @@ async def handle_tg(message: Message):
             return
 
         final_details = details
+        lead_id = await save_lead("telegram", str(uid), message.from_user.username, final_details)
+        if lead_id is None:
+            log.error(
+                "Telegram lead not saved: user_id=%s, db_ready=%s, complaint=%s, name=%s, vehicle=%s, phone=%s",
+                uid, pool is not None, bool(complaint_from(final_details)),
+                bool(owner_name_from(final_details)), bool(vehicle_from(final_details)), bool(phone_from(final_details)),
+            )
+            await answer_tg(
+                message,
+                "Все данные собраны, но сейчас не удалось сохранить заявку в CRM. "
+                "Я не буду отмечать её как оформленную. Позвоните мастеру: " + PHONE,
+            )
+            return
+
         pending_tg.discard(uid)
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
         booking_step_tg.pop(uid, None)
-        lead_id = await save_lead("telegram", str(uid), message.from_user.username, final_details)
         who = f"@{message.from_user.username}" if message.from_user.username else str(uid)
         vehicle = vehicle_from(final_details) or "не указан"
         work = complaint_from(final_details) or "не указана"
         sent = await notify_owner(
             f"Канал: Telegram\nКлиент: {who}\nМарка/модель: {vehicle}\nВид работы: {work}\n\n"
-            f"{final_details}\n\nCRM: {'сохранено' if lead_id else 'не сохранено'}",
+            f"{final_details}\n\nCRM: сохранено",
             lead_id=lead_id,
         )
         await answer_tg(
             message,
-            "Заявка передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону. "
+            "Заявка сохранена в CRM и передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону. "
             "После согласования даты вы получите подтверждение в боте." if sent
-            else f"Не удалось передать заявку мастеру автоматически. Позвоните: {PHONE}.",
+            else f"Заявка сохранена в CRM, но уведомление мастеру не доставлено. Позвоните мастеру: {PHONE}.",
         )
     else:
         await answer_tg(message, await ask_ai(text, f"tg:{uid}"))
@@ -1766,7 +1799,8 @@ async def process_max(update: dict[str, Any]):
         draft_phone_max.pop(uid, None)
         booking_step_max.pop(uid, None)
         await max_send(uid, "Заполнение отменено.")
-    elif text in {"1", BOOK, MASTER, "Записаться"}:
+    elif text in {"1", BOOK, MASTER, "Записаться"} or is_booking_intent(text):
+        log.info("MAX booking flow started: user_id=%s, voice=%s", uid, recognized_from_audio)
         pending_max.add(uid)
         draft_max.pop(uid, None)
         draft_phone_max.pop(uid, None)
@@ -1804,23 +1838,36 @@ async def process_max(update: dict[str, Any]):
             return
 
         final_details = details
+        lead_id = await save_lead("max", uid, username, final_details)
+        if lead_id is None:
+            log.error(
+                "MAX lead not saved: user_id=%s, db_ready=%s, complaint=%s, name=%s, vehicle=%s, phone=%s",
+                uid, pool is not None, bool(complaint_from(final_details)),
+                bool(owner_name_from(final_details)), bool(vehicle_from(final_details)), bool(phone_from(final_details)),
+            )
+            await max_send(
+                uid,
+                "Все данные собраны, но сейчас не удалось сохранить заявку в CRM. "
+                "Я не буду отмечать её как оформленную. Позвоните мастеру: " + PHONE,
+            )
+            return
+
         pending_max.discard(uid)
         draft_max.pop(uid, None)
         draft_phone_max.pop(uid, None)
         booking_step_max.pop(uid, None)
-        lead_id = await save_lead("max", uid, username, final_details)
         vehicle = vehicle_from(final_details) or "не указан"
         work = complaint_from(final_details) or "не указана"
         sent = await notify_owner(
             f"Канал: MAX\nКлиент: {username or uid}\nМарка/модель: {vehicle}\nВид работы: {work}\n\n"
-            f"{final_details}\n\nCRM: {'сохранено' if lead_id else 'не сохранено'}",
+            f"{final_details}\n\nCRM: сохранено",
             lead_id=lead_id,
         )
         await max_send(
             uid,
-            "Заявка передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону. "
+            "Заявка сохранена в CRM и передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону. "
             "После согласования даты вы получите подтверждение в боте." if sent
-            else f"Не удалось передать заявку автоматически. Позвоните: {PHONE}.",
+            else f"Заявка сохранена в CRM, но уведомление мастеру не доставлено. Позвоните мастеру: {PHONE}.",
         )
     else:
         answer = await ask_ai(text, f"max:{uid}")
