@@ -10,6 +10,8 @@ import re
 import shutil
 import ssl
 import wave
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -221,6 +223,23 @@ def vehicle_from(text: str) -> str | None:
         value = f"{match.group(1)} {match.group(2)}".strip(" .;,")
         if 3 <= len(value) <= 80:
             return value
+
+    model_aliases = (
+        (r"\b(?:приор[аыеу])\b", "ВАЗ Priora"),
+        (r"\b(?:вест[аыеу])\b", "Lada Vesta"),
+        (r"\b(?:грант[аыеу])\b", "Lada Granta"),
+        (r"\b(?:калин[аыеу])\b", "Lada Kalina"),
+        (r"\b(?:нива)\b", "Lada Niva"),
+        (r"\b(?:солярис[аеу]?)\b", "Hyundai Solaris"),
+        (r"\b(?:рио)\b", "Kia Rio"),
+        (r"\b(?:камри)\b", "Toyota Camry"),
+        (r"\b(?:логан[аеу]?)\b", "Renault Logan"),
+        (r"\b(?:дастер[аеу]?)\b", "Renault Duster"),
+        (r"\b(?:поло)\b", "Volkswagen Polo"),
+    )
+    for pattern, canonical in model_aliases:
+        if re.search(pattern, raw, re.IGNORECASE):
+            return canonical
     return None
 
 
@@ -228,7 +247,7 @@ def vehicle_from(text: str) -> str | None:
 def complaint_from(text: str) -> str | None:
     """Извлекает жалобу; остальные поля заявки не принимает за неисправность."""
     raw = (text or "").strip()
-    pattern = r"(?im)^\s*(?:жалоба(?:\s+клиента)?|проблема|неисправность|что\s+случилось|что\s+беспокоит|суть\s+обращения)\s*[:\-]\s*([^\n]+)"
+    pattern = r"(?im)^\s*(?:жалоба(?:\s+клиента)?|проблема|неисправность|что\s+случилось|что\s+беспокоит|суть\s+обращения|услуга|конкретная\s+услуга|вид\s+работы)\s*[:\-]\s*([^\n]+)"
     match = re.search(pattern, raw, re.I)
     if match:
         value = re.sub(r"\+?\d[\d\s().-]{8,}\d", " ", match.group(1)).strip(" .;,")
@@ -238,7 +257,7 @@ def complaint_from(text: str) -> str | None:
     field_line = re.compile(
         r"^(?:имя(?:\s+владельца)?|фио|владелец(?:\s+автомобиля)?|контактное\s+лицо|"
         r"меня\s+зовут|зовут|телефон|номер|авто(?:мобиль)?|машина|марка(?:\s+и\s+модель)?|"
-        r"модель|пробег|одометр|vin)\s*[:\-]",
+        r"модель|пробег|одометр|vin|услуга|конкретная\s+услуга|вид\s+работы|желаемое\s+время\s+записи|удобное\s+время|дата\s+записи|время\s+записи)\s*[:\-]",
         re.IGNORECASE,
     )
     for line in raw.splitlines():
@@ -249,7 +268,230 @@ def complaint_from(text: str) -> str | None:
         if line:
             kept.append(line)
     value = " ".join(kept).strip(" .;,")
-    return value[:1000] if len(value) >= 3 else None
+    if re.search(r"(?i)\b(?:сколько\s+стоит|какая\s+цена|прайс|стоимость)\b", value):
+        return None
+
+    # Очищаем свободную речь от уже выделяемых контактов и пожелания по времени.
+    cleaned = re.sub(r"\+?\d[\d\s().-]{8,}\d", " ", value)
+    cleaned = re.sub(r"(?i)\b(?:телефон|мой\s+номер|номер\s+телефона)\b[:\s]*", " ", cleaned)
+    cleaned = re.sub(
+        r"(?i)\b(?:меня\s+зовут|зовут)\s+[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]*(?:\s+[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]*){0,2}",
+        " ", cleaned,
+    )
+    cleaned = re.sub(r"(?i)\bя\s+[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]{1,30}(?=[,.;])", " ", cleaned)
+    cleaned = re.sub(r"(?i)\b(?:здравствуйте|добрый\s+день|добрый\s+вечер|пожалуйста)\b", " ", cleaned)
+    cleaned = re.sub(r"(?i)\b(?:у\s+меня|на\s+моей|на\s+моем|мой\s+автомобиль|моя\s+машина)\b", " ", cleaned)
+    cleaned = re.sub(
+        r"(?i)\b(?:смогу|могу|хочу|нужно|надо|можно)\s+(?:приехать|подъехать|заехать)\s+(?:в|на)\s+"
+        r"(?:сегодня|завтра|послезавтра|понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)"
+        r"(?:\s+(?:утром|днем|днём|вечером|после\s+обеда|в\s+\d{1,2}[:.]\d{2}))?", " ", cleaned,
+    )
+    appointment = requested_appointment_from(raw) if "requested_appointment_from" in globals() else None
+    if appointment:
+        cleaned = re.sub(re.escape(appointment), " ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?i)\b(?:хочу|нужно|надо|сделать|провести|запишите|записать|мне)\b", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .;,:-")
+
+    service_match = re.search(
+        r"(?i)(?:компьютерн\w*\s+диагностик\w*|развал[- ]схожд\w*|чип.?тюнинг(?:\s+(?:на\s+)?euro\s*2)?|"
+        r"egr\s*/?\s*dpf\s*off|диагностик\w*\s+и\s+ремонт\w*\s+одометр\w*|"
+        r"ремонт\w*\s+(?:ходов\w*|гбц|головк\w*\s+блок\w*)|регулировк\w*\s+клапан\w*)",
+        cleaned,
+    )
+    if service_match:
+        return service_match.group(0).strip(" .;,")[:1000]
+    symptom_words = r"(?i)(?:стуч|стук|гремит|грохот|вибрац|шумит|шум|не\s+завод|не\s+запуска|глохнет|ошибк|горит\s+чек|не\s+работает|теч[еет]|перегрев|дымит|тянет|дергает|дёргает|троит|свистит|скрипит|неисправност|потеря\s+мощности)"
+    if re.search(symptom_words, cleaned):
+        return cleaned[:1000] if len(cleaned) >= 3 else None
+    if re.search(r"(?i)\b(?:записаться|запишите|хочу\s+запис|нужна\s+запись)\b", value):
+        return None
+    return None
+
+
+def service_name_from(text: str) -> str | None:
+    """Извлекает конкретную услугу как из отдельного поля, так и из обычной речи."""
+    raw = text or ""
+    match = re.search(
+        r"(?im)^\s*(?:услуга|конкретная\s+услуга|вид\s+работы|требуемая\s+работа)\s*[:\-]\s*([^\n]{2,300})",
+        raw,
+    )
+    if match:
+        return match.group(1).strip(" .;,")
+    service_patterns = (
+        r"компьютерн\w*\s+диагностик\w*",
+        r"развал[- ]схожд\w*",
+        r"чип.?тюнинг(?:\s+(?:на\s+)?euro\s*2)?",
+        r"egr\s*/?\s*dpf\s*off",
+        r"диагностик\w*\s+и\s+ремонт\w*\s+одометр\w*",
+        r"ремонт\w*\s+(?:ходов\w*|гбц|головк\w*\s+блок\w*)",
+        r"регулировк\w*\s+клапан\w*",
+        r"ремонт\w*\s+приборн\w*\s+панел\w*",
+    )
+    for pattern in service_patterns:
+        match = re.search(pattern, raw, re.IGNORECASE)
+        if match:
+            return match.group(0).strip(" .;,")[:250]
+    return None
+
+
+def requested_appointment_from(text: str) -> str | None:
+    """Извлекает пожелание клиента по дате/времени, не считая его подтверждённой записью."""
+    patterns = (
+        r"(?im)^\s*(?:желаем(?:ая|ое)\s+дата\s+и\s+время|желаемое\s+время\s+записи|"
+        r"удобное\s+время|время\s+записи|дата\s+записи|когда\s+приехать)\s*[:\-]\s*([^\n]{2,100})",
+        r"(?i)\b(?:сегодня|завтра|послезавтра)(?:\s+(?:утром|днем|днём|вечером|после\s+обеда|в\s+\d{1,2}[:.]\d{2}))?",
+        r"(?i)\b(?:в\s+)?(?:понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)(?:\s+(?:утром|днем|днём|вечером|после\s+обеда|в\s+\d{1,2}[:.]\d{2}))?",
+        r"(?i)\b\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?(?:\s+(?:в\s+)?\d{1,2}[:.]\d{2})?",
+        r"(?i)\b(?:в\s+)?\d{1,2}[:.]\d{2}\b",
+        r"(?i)\b(?:запишите|записать|приехать|подъехать|заехать)\s+(?:меня\s+)?(?:на|в)\s+([^\n,.;]{2,70})",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text or "")
+        if match:
+            value = (match.group(1) if match.lastindex else match.group(0)).strip(" .;,")
+            if value and not re.search(r"(?i)\b(?:диагностик|ремонт|развал|чип-тюнинг)\b", value):
+                return value[:100]
+    return None
+
+
+def work_description_from(text: str) -> str | None:
+    """Единое описание обращения: конкретная услуга либо жалоба на неисправность."""
+    return service_name_from(text) or complaint_from(text)
+
+
+def request_type_from(text: str) -> str | None:
+    if service_name_from(text):
+        return "service"
+    if complaint_from(text):
+        return "complaint"
+    return None
+
+
+def looks_like_service_request(text: str) -> bool:
+    """Распознаёт текстовую заявку, даже если клиент не использовал слово «запись»."""
+    value = (text or "").lower().replace("ё", "е")
+    if re.search(r"(?i)\b(?:сколько\s+стоит|какая\s+цена|прайс|стоимость)\b", value):
+        return False
+    if re.search(r"(?i)\b(?:не\s+надо|не\s+хочу|не\s+записывай|отмена|отменить)\b", value):
+        return False
+    has_work = bool(re.search(
+        r"(?i)(?:диагностик|развал|схожд|чип.?тюнинг|egr|dpf|одометр|приборн(?:ая|ой)|"
+        r"ходов(?:ая|ку)|подвеск|тормоз|рулев|двигател|клапан|гбц|головк[аи]\s+блок|ремонт|"
+        r"стучит|стук|гремит|вибрац|не\s+завод|глохнет|ошибк[аи]|не\s+работает|"
+        r"теч[еет]|неисправност|перегрев|дымит|свистит|скрипит)", value
+    ))
+    has_action_or_context = bool(re.search(
+        r"(?i)(?:запис|завтра|послезавтра|сегодня|утром|вечером|в\s+\d{1,2}[:.]\d{2}|"
+        r"нужно|надо|хочу|сдела\w*|провед\w*|нужен|нужна|требуется|приехать|подъехать|заехать|"
+        r"меня\s+зовут|имя\s+владельца|телефон|мой\s+автомобиль|у\s+меня|на\s+моем|на\s+моей)", value
+    ))
+    return has_work and has_action_or_context
+
+
+def _append_field(details: str, label: str, value: str | None) -> str:
+    if not value:
+        return details
+    if re.search(rf"(?im)^\s*{re.escape(label)}\s*[:\-]", details):
+        return details
+    return f"{details.rstrip()}\n{label}: {value}".strip()
+
+
+async def extract_booking_fields(text: str) -> dict[str, str | None]:
+    """Извлекает поля заявки из свободной речи с помощью YandexGPT; отсутствующее оставляет пустым."""
+    empty: dict[str, str | None] = {
+        "owner_name": None, "vehicle": None, "phone": None,
+        "requested_appointment": None, "request_type": None,
+        "service": None, "complaint": None,
+    }
+    if not text or not YANDEX_API_KEY or not YANDEX_FOLDER_ID or http is None:
+        return empty
+
+    now_local = datetime.now(ZoneInfo("Asia/Tashkent")).strftime("%d.%m.%Y %H:%M")
+    prompt = f"""Ты извлекаешь сведения из сообщения клиента автосервиса. Это может быть текст или неточная расшифровка голосового сообщения.
+Верни ТОЛЬКО один JSON-объект без Markdown и пояснений со строковыми полями:
+owner_name, vehicle, phone, requested_appointment, request_type, service, complaint.
+Если сведения нет или оно неясно — ставь null. НИЧЕГО НЕ ВЫДУМЫВАЙ и не делай вывод о марке, имени или времени только по догадке.
+owner_name — имя владельца, только если оно названо клиентом.
+vehicle — марка и модель, только если они прямо названы (можно нормализовать очевидную форму вроде «на Приоре» в «ВАЗ Priora», если это однозначно).
+phone — номер телефона, только если произнесён/написан полностью; номер словами не угадывай.
+requested_appointment — пожелание клиента по дате/времени визита. Относительные даты («завтра», «в пятницу») разрешается уточнить относительно текущей даты/времени {now_local} по часовому поясу Asia/Tashkent. Сохраняй часть дня, если точного времени нет. Не назначай время самостоятельно.
+request_type — только "service", "complaint" или null. Если клиент просит конкретную работу из сервиса (например, компьютерная диагностика, развал-схождение, чип-тюнинг, ремонт ходовой, регулировка клапанов, ремонт ГБЦ, EGR/DPF off, одометр/приборная панель), ставь service и впиши название в service. Если описывает симптом/неисправность (стучит, глохнет, не заводится и т.п.), ставь complaint и кратко передай жалобу в complaint. Если есть и услуга, и симптом, заполни оба поля, а request_type поставь service только когда клиент прямо просит конкретную услугу; иначе complaint.
+Не считай вопрос о цене готовой записью, но извлекай поля, если они есть.
+Сообщение клиента:
+<message>{text[:4000]}</message>"""
+    configured_model = YANDEX_MODEL.strip().rstrip("/")
+    model_uri = configured_model.removesuffix("/latest") if configured_model.startswith("gpt://") else f"gpt://{YANDEX_FOLDER_ID}/{configured_model.removesuffix('/latest')}"
+    payload = {
+        "model": model_uri,
+        "messages": [
+            {"role": "system", "content": "Извлекай только явно присутствующие данные. Возвращай валидный JSON."},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": 350,
+        "temperature": 0,
+        "stream": False,
+    }
+    try:
+        async with http.post(
+            YANDEX_URL,
+            headers={
+                "Authorization": f"Api-Key {YANDEX_API_KEY}",
+                "OpenAI-Project": YANDEX_FOLDER_ID,
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=20,
+        ) as response:
+            data = await response.json(content_type=None)
+            if response.status >= 400:
+                log.warning("Ошибка извлечения полей заявки YandexGPT HTTP %s: %s", response.status, str(data)[:400])
+                return empty
+        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        if isinstance(content, list):
+            content = "".join(str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in content)
+        match = re.search(r"\{.*\}", str(content), re.S)
+        parsed = json.loads(match.group(0)) if match else {}
+        result = {key: (str(parsed.get(key)).strip() if parsed.get(key) is not None else None) for key in empty}
+        for key, max_len in (("owner_name", 60), ("vehicle", 100), ("phone", 40), ("requested_appointment", 100), ("service", 250), ("complaint", 600)):
+            if result[key]:
+                result[key] = result[key][:max_len].strip(" .;,\n") or None
+        if result["request_type"] not in {"service", "complaint"}:
+            result["request_type"] = "service" if result["service"] else ("complaint" if result["complaint"] else None)
+        if result["phone"] and not phone_from(result["phone"]):
+            result["phone"] = None
+        if result["owner_name"] and (len(result["owner_name"]) < 2 or re.search(r"\d", result["owner_name"])):
+            result["owner_name"] = None
+        log.info("YandexGPT извлёк поля заявки: name=%s vehicle=%s phone=%s time=%s type=%s",
+                 bool(result["owner_name"]), bool(result["vehicle"]), bool(result["phone"]),
+                 bool(result["requested_appointment"]), result["request_type"])
+        return result
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError):
+        log.exception("Не удалось извлечь поля заявки через YandexGPT")
+        return empty
+
+
+async def enrich_booking_details(details: str) -> str:
+    """Сохраняет оригинальное сообщение и добавляет отдельные распознанные поля."""
+    extracted = await extract_booking_fields(details)
+    enriched = details.strip()
+
+    if extracted.get("owner_name") and not owner_name_from(enriched):
+        enriched = _append_field(enriched, "Имя владельца", extracted["owner_name"])
+    if extracted.get("vehicle") and not vehicle_from(enriched):
+        enriched = _append_field(enriched, "Автомобиль", extracted["vehicle"])
+    if extracted.get("phone") and not phone_from(enriched):
+        enriched = _append_field(enriched, "Телефон", phone_from(extracted["phone"]) or extracted["phone"])
+    if extracted.get("requested_appointment") and not re.search(
+        r"(?im)^\s*(?:желаемое\s+время\s+записи|удобное\s+время|дата\s+записи|время\s+записи)\s*[:\-]", enriched
+    ):
+        # Сохраняем нормализованное значение YandexGPT отдельным полем;
+        # исходная формулировка клиента остаётся в тексте выше.
+        enriched = _append_field(enriched, "Желаемое время записи", extracted["requested_appointment"])
+    if extracted.get("service") and not service_name_from(enriched):
+        enriched = _append_field(enriched, "Услуга", extracted["service"])
+    elif extracted.get("complaint") and not re.search(r"(?im)^\s*жалоба\s*[:\-]", enriched):
+        enriched = _append_field(enriched, "Жалоба", extracted["complaint"])
+    return enriched[:8000]
 
 
 def label_booking_reply(text: str, step: str) -> str:
@@ -362,6 +604,9 @@ async def init_db():
           created_at TIMESTAMPTZ DEFAULT NOW());
         ALTER TABLE leads ADD COLUMN IF NOT EXISTS complaint TEXT;
         ALTER TABLE leads ADD COLUMN IF NOT EXISTS appointment_date TEXT;
+        ALTER TABLE leads ADD COLUMN IF NOT EXISTS requested_appointment TEXT;
+        ALTER TABLE leads ADD COLUMN IF NOT EXISTS request_type TEXT;
+        ALTER TABLE leads ADD COLUMN IF NOT EXISTS service_name TEXT;
         ALTER TABLE leads ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
         ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'не указан';
         ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS next_service_date DATE;
@@ -389,7 +634,10 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
     phone = phone_from(details)
     name = owner_name_from(details)
     vehicle, mileage, vin = vehicle_from(details), mileage_from(details), vin_from(details)
-    complaint = complaint_from(details)
+    service_name = service_name_from(details)
+    complaint = work_description_from(details)
+    request_type = request_type_from(details)
+    requested_appointment = requested_appointment_from(details)
     complete = bool(phone and name and vehicle and complaint)
     lead_status = "new" if complete else "incomplete"
 
@@ -492,16 +740,17 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
                 )
                 if draft_id:
                     await c.execute(
-                        """UPDATE leads SET details=$1, complaint=$2, status=$3
-                           WHERE id=$4""",
-                        details[:8000], complaint, lead_status, draft_id
+                        """UPDATE leads SET details=$1, complaint=$2, status=$3,
+                               requested_appointment=$4, request_type=$5, service_name=$6
+                           WHERE id=$7""",
+                        details[:8000], complaint, lead_status, requested_appointment, request_type, service_name, draft_id
                     )
                     lead_id = draft_id
                 else:
                     lead_id = await c.fetchval(
-                        """INSERT INTO leads(customer_id,platform,details,complaint,status)
-                           VALUES($1,$2,$3,$4,$5) RETURNING id""",
-                        cid, platform, details[:8000], complaint, lead_status
+                        """INSERT INTO leads(customer_id,platform,details,complaint,status,requested_appointment,request_type,service_name)
+                           VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id""",
+                        cid, platform, details[:8000], complaint, lead_status, requested_appointment, request_type, service_name
                     )
         log.info(
             "Заявка %s: lead_id=%s platform=%s user_id=%s missing=%s",
@@ -595,7 +844,7 @@ async def leads(message: Message):
         await message.answer("PostgreSQL не подключена.")
         return
     async with pool.acquire() as c:
-        rows = await c.fetch("""SELECT l.id,l.platform,l.details,l.status,l.appointment_date,l.created_at,c.name,c.phone
+        rows = await c.fetch("""SELECT l.id,l.platform,l.details,l.status,l.appointment_date,l.requested_appointment,l.request_type,l.service_name,l.complaint,l.created_at,c.name,c.phone
           FROM leads l JOIN customers c ON c.id=l.customer_id ORDER BY l.created_at DESC LIMIT 10""")
     if not rows:
         await message.answer("Заявок пока нет.")
@@ -612,7 +861,11 @@ async def leads(message: Message):
             status_label = "🕓 Ожидает подтверждения мастером"
         out.append(
             f"\n#{r['id']} {r['created_at'].astimezone().strftime('%d.%m %H:%M')} · {r['platform']}\n"
-            f"{status_label}\n{r['name'] or 'Имя не указано'} · {r['phone']}\n{r['details'][:500]}"
+            f"{status_label}\n{r['name'] or 'Имя не указано'} · {r['phone']}\n"
+            f"Обращение ({'услуга' if r['request_type'] == 'service' else 'жалоба' if r['request_type'] == 'complaint' else 'тип не определён'}): "
+            f"{r['service_name'] or r['complaint'] or work_description_from(r['details']) or 'не указано'}\n"
+            f"Пожелание по времени: {r['requested_appointment'] or requested_appointment_from(r['details']) or 'не указано'}\n"
+            f"{r['details'][:400]}"
         )
     await message.answer("\n".join(out)[:3900])
 
@@ -1515,12 +1768,13 @@ async def send_customer_confirmation(row: Any, appointment_date: str) -> bool:
     user_id = str(row["platform_user_id"] or "")
     details = str(row["details"] or "")
     vehicle = vehicle_from(details) or "не указан"
-    work = complaint_from(details) or "не указана"
+    work = work_description_from(details) or "не указана"
     message_text = (
         "✅ ВАША ЗАПИСЬ ПОДТВЕРЖДЕНА — DIN AUTO RVK\n\n"
         f"📅 Дата и время: {appointment_date}\n"
         f"🚗 Автомобиль: {vehicle}\n"
-        f"🔧 Вид работы: {work}\n\n"
+        f"🔧 Вид обращения: {work}\n"
+        f"\n"
         f"Адрес: {ADDRESS}\nТелефон: {PHONE}"
     )
     try:
@@ -1555,14 +1809,16 @@ async def confirm_lead_callback(callback: CallbackQuery):
         await callback.answer("Эта запись уже подтверждена.", show_alert=True)
         return
     vehicle = vehicle_from(row["details"]) or "не указан"
-    work = complaint_from(row["details"]) or "не указана"
+    work = work_description_from(row["details"]) or "не указана"
     pending_owner_confirmation[callback.from_user.id] = lead_id
     await callback.answer("Заявка выбрана")
     if callback.message:
         await callback.message.answer(
             f"Подтверждение заявки №{lead_id}\n"
             f"🚗 Марка/модель: {vehicle}\n"
-            f"🔧 Вид работы: {work}\n\n"
+            f"🔧 Вид обращения: {work}\n"
+        f"\n"
+            f"Пожелание клиента по времени: {requested_appointment_from(row['details']) or 'не указано'}\n\n"
             "Введите согласованные с клиентом дату и время одним сообщением.\n"
             "Например: 22.12.2026 в 14:30\n"
             "Или отправьте «Отмена», чтобы не подтверждать запись."
@@ -1623,7 +1879,7 @@ async def handle_tg(message: Message):
             return
         delivered = await send_customer_confirmation(confirmed, appointment_date)
         vehicle = vehicle_from(confirmed["details"]) or "не указан"
-        work = complaint_from(confirmed["details"]) or "не указана"
+        work = work_description_from(confirmed["details"]) or "не указана"
         await message.answer(
             f"{'✅ Запись подтверждена, клиент уведомлён.' if delivered else '✅ Подтверждение сохранено, но сообщение клиенту не доставлено.'}\n\n"
             f"Заявка №{lead_id}\nДата и время: {appointment_date}\n"
@@ -1646,24 +1902,29 @@ async def handle_tg(message: Message):
         draft_phone_tg.pop(uid, None)
         booking_step_tg.pop(uid, None)
         await answer_tg(message, "Заполнение отменено.")
-    elif uid not in pending_tg and (recognized_from_audio or text in {BOOK, MASTER} or is_booking_intent(text)):
+    elif uid not in pending_tg and (recognized_from_audio or text in {BOOK, MASTER} or is_booking_intent(text) or looks_like_service_request(text)):
         log.info("Telegram booking flow started: user_id=%s, voice=%s", uid, recognized_from_audio)
         pending_tg.add(uid)
         draft_phone_tg.pop(uid, None)
-        draft = text.strip() if recognized_from_audio else ""
+        draft = text.strip() if recognized_from_audio or is_booking_intent(text) or looks_like_service_request(text) else ""
+        if draft:
+            draft = await enrich_booking_details(draft)
         draft_tg[uid] = draft
         missing = missing_booking_field(draft)
         booking_step_tg[uid] = missing or "details"
-        if recognized_from_audio:
+        if draft:
             lead_id = await save_lead("telegram", str(uid), message.from_user.username, draft)
             if lead_id is None:
-                await answer_tg(message, "Голосовое распознано, но CRM пока не смогла записать заявку. Проверьте подключение PostgreSQL. Я сохранил текст в текущем диалоге; отправьте недостающие данные следующим сообщением.")
+                await answer_tg(message, "Я распознал сообщение, но не смог сохранить заявку в CRM. Проверьте подключение PostgreSQL. Пока не отмечаю заявку как оформленную.")
                 return
             if missing:
                 who = f"@{message.from_user.username}" if message.from_user.username else str(uid)
                 await notify_owner(
-                    f"Черновая заявка №{lead_id} — требуется уточнение данных\nКанал: Telegram\nКлиент: {who}\n\n"
-                    f"Задание: {draft}\n\nCRM: черновик сохранён, подтверждать запись пока нельзя"
+                    f"Черновая заявка №{lead_id} — требуется уточнение данных\nКанал: Telegram\nКлиент: {who}\n"
+                    f"Имя: {owner_name_from(draft) or 'не указано'}\nАвтомобиль: {vehicle_from(draft) or 'не указан'}\n"
+                    f"Вид обращения: {work_description_from(draft) or 'не определён'}\n"
+                    f"Пожелание по времени: {requested_appointment_from(draft) or 'не указано'}\n\n"
+                    f"Исходное сообщение: {draft}\n\nCRM: черновик сохранён, подтверждать запись пока нельзя"
                 )
                 needed = ", ".join(missing_booking_fields(draft))
                 await answer_tg(message, f"📝 Черновая заявка №{lead_id} уже сохранена в CRM. Для завершения нужны: {needed}. Можно прислать всё одним сообщением или голосом.")
@@ -1672,7 +1933,8 @@ async def handle_tg(message: Message):
                 draft_tg.pop(uid, None)
                 sent = await notify_owner(
                     f"Канал: Telegram\nКлиент: {message.from_user.username or uid}\nМарка/модель: {vehicle_from(draft)}\n"
-                    f"Вид работы: {complaint_from(draft)}\n\n{draft}\n\nCRM: сохранено",
+                    f"Вид обращения: {work_description_from(draft) or 'не определено'}\n"
+                    f"Пожелание по времени: {requested_appointment_from(draft) or 'не указано'}\n\n{draft}\n\nCRM: сохранено",
                     lead_id=lead_id,
                 )
                 await answer_tg(message, "Заявка сохранена в CRM и передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону." if sent else f"Заявка сохранена в CRM, но уведомление мастеру не доставлено. Позвоните мастеру: {PHONE}.")
@@ -1691,6 +1953,7 @@ async def handle_tg(message: Message):
         incoming = label_booking_reply(text, step)
         draft = draft_tg.get(uid, "")
         details = "\n".join(part for part in (draft, incoming) if part).strip()
+        details = await enrich_booking_details(details)
         phone = phone_from(details) or draft_phone_tg.get(uid)
         if phone and not phone_from(details):
             details = append_phone_to_draft(details, phone)
@@ -1734,9 +1997,10 @@ async def handle_tg(message: Message):
         booking_step_tg.pop(uid, None)
         who = f"@{message.from_user.username}" if message.from_user.username else str(uid)
         vehicle = vehicle_from(final_details) or "не указан"
-        work = complaint_from(final_details) or "не указана"
+        work = work_description_from(final_details) or "не указана"
         sent = await notify_owner(
-            f"Канал: Telegram\nКлиент: {who}\nМарка/модель: {vehicle}\nВид работы: {work}\n\n"
+            f"Канал: Telegram\nКлиент: {who}\nМарка/модель: {vehicle}\nВид обращения: {work}\n"
+            f"Пожелание по времени: {requested_appointment_from(final_details) or 'не указано'}\n\n"
             f"{final_details}\n\nCRM: сохранено",
             lead_id=lead_id,
         )
@@ -1993,23 +2257,28 @@ async def process_max(update: dict[str, Any]):
         draft_phone_max.pop(uid, None)
         booking_step_max.pop(uid, None)
         await max_send(uid, "Заполнение отменено.")
-    elif uid not in pending_max and (recognized_from_audio or text in {"1", BOOK, MASTER, "Записаться"} or is_booking_intent(text)):
+    elif uid not in pending_max and (recognized_from_audio or text in {"1", BOOK, MASTER, "Записаться"} or is_booking_intent(text) or looks_like_service_request(text)):
         log.info("MAX booking flow started: user_id=%s, voice=%s", uid, recognized_from_audio)
         pending_max.add(uid)
         draft_phone_max.pop(uid, None)
-        draft = text.strip() if recognized_from_audio else ""
+        draft = text.strip() if recognized_from_audio or is_booking_intent(text) or looks_like_service_request(text) else ""
+        if draft:
+            draft = await enrich_booking_details(draft)
         draft_max[uid] = draft
         missing = missing_booking_field(draft)
         booking_step_max[uid] = missing or "details"
-        if recognized_from_audio:
+        if draft:
             lead_id = await save_lead("max", uid, username, draft)
             if lead_id is None:
-                await max_send(uid, "Голосовое распознано, но CRM пока не смогла записать заявку. Проверьте подключение PostgreSQL. Я сохранил текст в текущем диалоге; отправьте недостающие данные следующим сообщением.", booking=True)
+                await max_send(uid, "Я распознал сообщение, но не смог сохранить заявку в CRM. Проверьте подключение PostgreSQL. Пока не отмечаю заявку как оформленную.", booking=True)
                 return
             if missing:
                 await notify_owner(
-                    f"Черновая заявка №{lead_id} — требуется уточнение данных\nКанал: MAX\nКлиент: {username or uid}\n\n"
-                    f"Задание: {draft}\n\nCRM: черновик сохранён, подтверждать запись пока нельзя"
+                    f"Черновая заявка №{lead_id} — требуется уточнение данных\nКанал: MAX\nКлиент: {username or uid}\n"
+                    f"Имя: {owner_name_from(draft) or 'не указано'}\nАвтомобиль: {vehicle_from(draft) or 'не указан'}\n"
+                    f"Вид обращения: {work_description_from(draft) or 'не определён'}\n"
+                    f"Пожелание по времени: {requested_appointment_from(draft) or 'не указано'}\n\n"
+                    f"Исходное сообщение: {draft}\n\nCRM: черновик сохранён, подтверждать запись пока нельзя"
                 )
                 needed = ", ".join(missing_booking_fields(draft))
                 await max_send(uid, f"📝 Черновая заявка №{lead_id} уже сохранена в CRM. Для завершения нужны: {needed}. Можно прислать всё одним сообщением или голосом.", booking=True)
@@ -2018,7 +2287,8 @@ async def process_max(update: dict[str, Any]):
                 draft_max.pop(uid, None)
                 sent = await notify_owner(
                     f"Канал: MAX\nКлиент: {username or uid}\nМарка/модель: {vehicle_from(draft)}\n"
-                    f"Вид работы: {complaint_from(draft)}\n\n{draft}\n\nCRM: сохранено",
+                    f"Вид обращения: {work_description_from(draft) or 'не определено'}\n"
+                    f"Пожелание по времени: {requested_appointment_from(draft) or 'не указано'}\n\n{draft}\n\nCRM: сохранено",
                     lead_id=lead_id,
                 )
                 await max_send(uid, "Заявка сохранена в CRM и передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону." if sent else f"Заявка сохранена в CRM, но уведомление мастеру не доставлено. Позвоните мастеру: {PHONE}.", booking=True)
@@ -2040,6 +2310,7 @@ async def process_max(update: dict[str, Any]):
             incoming = "\n".join(part for part in (incoming, contact_line) if part)
         draft = draft_max.get(uid, "")
         details = "\n".join(part for part in (draft, incoming) if part).strip()
+        details = await enrich_booking_details(details)
         phone = phone_from(details) or phone_from_contact or draft_phone_max.get(uid)
         if phone and not phone_from(details):
             details = append_phone_to_draft(details, phone)
@@ -2086,9 +2357,10 @@ async def process_max(update: dict[str, Any]):
         draft_phone_max.pop(uid, None)
         booking_step_max.pop(uid, None)
         vehicle = vehicle_from(final_details) or "не указан"
-        work = complaint_from(final_details) or "не указана"
+        work = work_description_from(final_details) or "не указана"
         sent = await notify_owner(
-            f"Канал: MAX\nКлиент: {username or uid}\nМарка/модель: {vehicle}\nВид работы: {work}\n\n"
+            f"Канал: MAX\nКлиент: {username or uid}\nМарка/модель: {vehicle}\nВид обращения: {work}\n"
+            f"Пожелание по времени: {requested_appointment_from(final_details) or 'не указано'}\n\n"
             f"{final_details}\n\nCRM: сохранено",
             lead_id=lead_id,
         )
