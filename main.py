@@ -716,23 +716,20 @@ async def make_voice(text: str, audio_format: str = "oggopus") -> bytes | None:
     if not VOICE_ENABLED or not YANDEX_API_KEY or not YANDEX_FOLDER_ID or http is None:
         return None
     try:
-        form = aiohttp.FormData()
-        # SSML <sub> закрепляет нужное русское произношение названия бренда,
-        # не меняя текстовое сообщение, которое видит клиент.
+        # SpeechKit API v1 expects URL-encoded form fields, not multipart/form-data.
+        # Passing a plain dict to aiohttp encodes it as application/x-www-form-urlencoded.
         fields = {
             "ssml": make_tts_ssml(text),
             "lang": "ru-RU",
             "voice": TTS_VOICE,
             "format": audio_format,
         }
-        # Для ключа сервисного аккаунта folderId в SpeechKit не передаётся.
+        # For a service-account API key, folderId is not sent unless explicitly configured.
         if SPEECHKIT_FOLDER_ID:
             fields["folderId"] = SPEECHKIT_FOLDER_ID
-        for key, value in fields.items():
-            form.add_field(key, value)
         async with http.post(
             TTS_URL,
-            data=form,
+            data=fields,
             headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"},
             timeout=35,
         ) as r:
