@@ -1443,6 +1443,7 @@ async def handle_tg(message: Message):
     if not message.from_user:
         return
     text = (message.text or message.caption or "").strip()
+    recognized_from_audio = False
     if not text and message.voice:
         if message.voice.duration > 30 or (message.voice.file_size and message.voice.file_size > 1024 * 1024):
             await answer_tg(message, "Голосовое сообщение должно быть не длиннее 30 секунд и не больше 1 МБ. Можно отправить его частями или написать текстом.")
@@ -1458,6 +1459,7 @@ async def handle_tg(message: Message):
         if not text:
             await answer_tg(message, "Не получилось разобрать голосовое сообщение. Попробуйте ещё раз или отправьте текстом.")
             return
+        recognized_from_audio = True
         await message.answer(f"📝 Я распознал: {text}")
     if not text:
         await answer_tg(message, "Пожалуйста, отправьте текст или выберите действие в меню.")
@@ -1497,13 +1499,20 @@ async def handle_tg(message: Message):
         draft_phone_tg.pop(uid, None)
         booking_step_tg.pop(uid, None)
         await answer_tg(message, "Заполнение отменено.")
-    elif text in {BOOK, MASTER} or is_booking_intent(text):
-        log.info("Telegram booking flow started: user_id=%s, voice=%s", uid, bool(message.voice))
+    elif (recognized_from_audio and uid not in pending_tg) or text in {BOOK, MASTER} or is_booking_intent(text):
+        log.info("Telegram booking flow started: user_id=%s, voice=%s", uid, recognized_from_audio)
         pending_tg.add(uid)
-        draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
-        booking_step_tg[uid] = "details"
-        await answer_tg(message, booking_prompt())
+        # Распознанное голосовое сразу становится содержанием заявки.
+        # Не просим клиента повторять уже описанную работу.
+        draft = text.strip() if recognized_from_audio else ""
+        draft_tg[uid] = draft
+        missing = missing_booking_field(draft)
+        booking_step_tg[uid] = missing or "details"
+        if recognized_from_audio:
+            await answer_tg(message, booking_question(missing) if missing else "Описание задания принято. Укажите недостающие данные для связи.")
+        else:
+            await answer_tg(message, booking_prompt())
     elif text == CALL:
         await answer_tg(message, f"Позвонить мастеру: {PHONE}")
     elif text == PRICE:
@@ -1525,7 +1534,19 @@ async def handle_tg(message: Message):
         missing = missing_booking_field(details)
         if missing:
             booking_step_tg[uid] = missing
-            await answer_tg(message, booking_question(missing))
+            missing_labels = {
+                "complaint": "описание работы/неисправности",
+                "name": "имя владельца",
+                "vehicle": "марку и модель автомобиля",
+                "phone": "номер телефона",
+            }
+            needed = []
+            probe = details
+            if not complaint_from(probe): needed.append(missing_labels["complaint"])
+            if not owner_name_from(probe): needed.append(missing_labels["name"])
+            if not vehicle_from(probe): needed.append(missing_labels["vehicle"])
+            if not phone_from(probe): needed.append(missing_labels["phone"])
+            await answer_tg(message, "Описание задания сохранено. Чтобы не задавать вопросы по одному, отправьте одним сообщением недостающие данные: " + ", ".join(needed) + ". Можно также ответить одним голосовым сообщением.")
             return
 
         final_details = details
@@ -1799,13 +1820,19 @@ async def process_max(update: dict[str, Any]):
         draft_phone_max.pop(uid, None)
         booking_step_max.pop(uid, None)
         await max_send(uid, "Заполнение отменено.")
-    elif text in {"1", BOOK, MASTER, "Записаться"} or is_booking_intent(text):
+    elif (recognized_from_audio and uid not in pending_max) or text in {"1", BOOK, MASTER, "Записаться"} or is_booking_intent(text):
         log.info("MAX booking flow started: user_id=%s, voice=%s", uid, recognized_from_audio)
         pending_max.add(uid)
-        draft_max.pop(uid, None)
         draft_phone_max.pop(uid, None)
-        booking_step_max[uid] = "details"
-        await max_send(uid, booking_prompt(), booking=True)
+        # Голосовое описание работы сохраняем как жалобу/задание без повторного вопроса.
+        draft = text.strip() if recognized_from_audio else ""
+        draft_max[uid] = draft
+        missing = missing_booking_field(draft)
+        booking_step_max[uid] = missing or "details"
+        if recognized_from_audio:
+            await max_send(uid, booking_question(missing) if missing else "Описание задания принято. Укажите недостающие данные для связи.", booking=True)
+        else:
+            await max_send(uid, booking_prompt(), booking=True)
     elif text in {"2", CALL, "Позвонить"}:
         await max_send(uid, f"Позвонить мастеру: {PHONE}")
     elif text in {"3", PRICE, "Прайс"}:
@@ -1830,10 +1857,21 @@ async def process_max(update: dict[str, Any]):
         missing = missing_booking_field(details)
         if missing:
             booking_step_max[uid] = missing
+            missing_labels = {
+                "complaint": "описание работы/неисправности",
+                "name": "имя владельца",
+                "vehicle": "марку и модель автомобиля",
+                "phone": "номер телефона",
+            }
+            needed = []
+            if not complaint_from(details): needed.append(missing_labels["complaint"])
+            if not owner_name_from(details): needed.append(missing_labels["name"])
+            if not vehicle_from(details): needed.append(missing_labels["vehicle"])
+            if not phone_from(details): needed.append(missing_labels["phone"])
             await max_send(
                 uid,
-                booking_question(missing),
-                booking=(missing == "phone"),
+                "Описание задания сохранено. Чтобы не задавать вопросы по одному, отправьте одним сообщением недостающие данные: " + ", ".join(needed) + ". Можно также ответить одним голосовым сообщением.",
+                booking=True,
             )
             return
 
