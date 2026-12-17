@@ -11,6 +11,7 @@ import shutil
 import ssl
 import wave
 from datetime import datetime
+from difflib import SequenceMatcher
 from zoneinfo import ZoneInfo
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -1162,7 +1163,7 @@ async def _convert_audio_to_oggopus(audio: bytes, platform: str) -> bytes | None
 
 
 async def _convert_audio_to_lpcm(audio: bytes, platform: str) -> bytes | None:
-    """Convert any FFmpeg-readable audio to mono 16 kHz signed 16-bit PCM."""
+    """Подготавливает улучшенную моно-дорожку 16 кГц для второго варианта STT."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         log.warning("FFmpeg не установлен: резервная конвертация аудио из %s недоступна", platform)
@@ -1172,17 +1173,18 @@ async def _convert_audio_to_lpcm(audio: bytes, platform: str) -> bytes | None:
             ffmpeg,
             "-hide_banner", "-loglevel", "error",
             "-i", "pipe:0",
-            "-ac", "1", "-ar", "16000",
+            "-vn", "-ac", "1", "-ar", "16000",
+            "-af", "highpass=f=70,lowpass=f=7600,dynaudnorm=f=150:g=10",
             "-f", "s16le", "pipe:1",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(process.communicate(audio), timeout=20)
+        stdout, stderr = await asyncio.wait_for(process.communicate(audio), timeout=25)
         if process.returncode != 0 or not stdout:
             log.warning(
-                "FFmpeg не смог преобразовать аудио из %s в LPCM: %s",
-                platform, stderr.decode("utf-8", "replace")[:300],
+                "FFmpeg не смог подготовить резервное LPCM-аудио из %s: %s",
+                platform, stderr.decode("utf-8", "replace")[:350],
             )
             return None
         return stdout
@@ -1191,25 +1193,127 @@ async def _convert_audio_to_lpcm(audio: bytes, platform: str) -> bytes | None:
         return None
 
 
-async def recognize_speech(audio: bytes, platform: str) -> str | None:
-    """Распознаёт короткие аудио MAX/Telegram через Yandex SpeechKit STT v1."""
+async def reconcile_voice_transcripts(candidates: list[str], platform: str) -> str | None:
+    """Осторожно сводит независимые варианты STT, не придумывая сведения клиента."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        value = re.sub(r"\s+", " ", str(candidate or "")).strip(" \t\r\n.,;-")
+        key = value.casefold()
+        if value and key not in seen:
+            cleaned.append(value[:4000])
+            seen.add(key)
+    if not cleaned:
+        return None
+    fallback = max(cleaned, key=len)
+    if len(cleaned) == 1 and not (YANDEX_API_KEY and YANDEX_FOLDER_ID and http is not None):
+        return cleaned[0]
+    if len(cleaned) == 1:
+        # Даже один вариант полезно нормализовать, но только при высокой близости к оригиналу.
+        pass
+    if not YANDEX_API_KEY or not YANDEX_FOLDER_ID or http is None:
+        return fallback
+
+    transcript_list = "\n".join(f"Вариант {i + 1}: {value}" for i, value in enumerate(cleaned[:3]))
+    prompt = f"""Ты редактор автоматической расшифровки русской речи для автосервиса.
+Ниже один или несколько вариантов распознавания ОДНОГО голосового сообщения.
+Верни только итоговую расшифровку, без пояснений и без кавычек.
+
+Задача — исправить только очевидные ошибки распознавания и пунктуацию, сохранив смысл и все сведения клиента.
+Контекст автосервиса Din Auto RVK. Слова и названия, которые могут встретиться:
+компьютерная диагностика, развал-схождение, чип-тюнинг, Euro 2, EGR, DPF,
+одометр, приборная панель, ходовая, подвеска, регулировка клапанов, ГБЦ;
+Lada/Лада Vesta/Вesta, Granta/Гранта, Priora/Приора, Kalina/Калина, Niva/Нива,
+УАЗ, ГАЗ, Toyota/Тойота, Kia/Киа, Hyundai/Хендай, Renault/Рено, Nissan/Ниссан,
+Volkswagen/Фольксваген, Skoda/Шкода, Chevrolet/Шевроле, Ford/Форд, BMW/БМВ,
+Mercedes/Мерседес, Audi/Ауди, Mazda/Мазда, Honda/Хонда, Geely/Джили, Chery/Черри, Haval/Хавал.
+
+Строгие правила:
+1. Не добавляй марку, модель, имя, телефон, дату, время, услугу или неисправность, которых нет в вариантах.
+2. Не угадывай цифры и не исправляй телефон по предположению. Если варианты расходятся в цифрах, оставь наиболее ясно совпадающую часть или напиши [неразборчиво] вместо спорной цифры.
+3. Используй автомобильный термин только тогда, когда он действительно близок по звучанию к распознанным словам.
+4. Не превращай жалобу в заказ услуги и наоборот.
+5. Не пересказывай и не сокращай. Сохрани разговорную формулировку клиента.
+6. Если сомневаешься, оставь исходную формулировку, а не выдумывай исправление.
+
+{transcript_list}
+"""
+    configured_model = YANDEX_MODEL.strip().rstrip("/")
+    model_uri = configured_model.removesuffix("/latest") if configured_model.startswith("gpt://") else f"gpt://{YANDEX_FOLDER_ID}/{configured_model.removesuffix('/latest')}"
+    payload = {
+        "model": model_uri,
+        "messages": [
+            {"role": "system", "content": "Исправляй расшифровку консервативно. Не выдумывай данные. Возвращай только текст."},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": 500,
+        "temperature": 0,
+        "stream": False,
+    }
+    try:
+        async with http.post(
+            YANDEX_URL,
+            headers={
+                "Authorization": f"Api-Key {YANDEX_API_KEY}",
+                "OpenAI-Project": YANDEX_FOLDER_ID,
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=22,
+        ) as response:
+            data = await response.json(content_type=None)
+            if response.status >= 400:
+                log.warning("Voice transcript correction HTTP %s: %s", response.status, str(data)[:350])
+                return fallback
+        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        if isinstance(content, list):
+            content = "".join(str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in content)
+        corrected = re.sub(r"\s+", " ", str(content or "")).strip().strip('"«»')
+        if not corrected or len(corrected) > max(500, len(fallback) * 2):
+            return fallback
+        norm = lambda value: re.sub(r"[^0-9a-zа-яё]", "", value.casefold())
+        corrected_norm = norm(corrected)
+        similarity = max(
+            SequenceMatcher(None, norm(candidate), corrected_norm).ratio()
+            for candidate in cleaned
+        )
+        # Защита от того, чтобы LLM заменила исходную речь своим предположением.
+        minimum_similarity = 0.48 if len(cleaned) > 1 else 0.62
+        if similarity < minimum_similarity:
+            log.warning("Коррекция расшифровки отклонена как слишком отличающаяся: platform=%s similarity=%.2f", platform, similarity)
+            return fallback
+        log.info("Расшифровка %s сверена: вариантов=%s, correction_applied=%s", platform, len(cleaned), corrected != fallback)
+        return corrected[:4000]
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError):
+        log.exception("Не удалось сверить варианты расшифровки %s", platform)
+        return fallback
+
+
+async def recognize_speech(
+    audio: bytes,
+    platform: str,
+    reference_transcription: str | None = None,
+) -> str | None:
+    """Распознаёт короткие аудио двумя способами и сверяет варианты для повышения точности."""
     if not YANDEX_API_KEY or http is None:
         log.warning("SpeechKit STT недоступен: нет API-ключа или HTTP-сессии")
         return None
     if not audio:
         log.warning("Получено пустое аудио из %s", platform)
         return None
-    if len(audio) > 1024 * 1024:
-        log.warning("Аудио из %s больше лимита синхронного SpeechKit 1 МБ", platform)
-        return None
 
     folder_id = SPEECHKIT_FOLDER_ID or YANDEX_FOLDER_ID
-    base_params = {"lang": "ru-RU", "topic": "general"}
+    base_params = {
+        "lang": "ru-RU",
+        "topic": "general",
+        "rawResults": "false",
+        "profanityFilter": "false",
+    }
     if folder_id:
         base_params["folderId"] = folder_id
 
-    # MAX иногда присылает OGG-контейнер с кодеком, отличным от Opus.
-    # Один лишь заголовок OggS не гарантирует совместимость с SpeechKit.
+    # Синхронный SpeechKit ограничивает один файл 1 МБ, 30 секундами и одним каналом.
+    # Если исходник крупнее, пробуем сначала сжать в OggOpus, а не отбрасываем его сразу.
     attempts: list[tuple[str, bytes, dict[str, str]]] = []
     if audio.startswith(b"RIFF") and audio[8:12] == b"WAVE":
         try:
@@ -1217,27 +1321,43 @@ async def recognize_speech(audio: bytes, platform: str) -> str | None:
                 channels = wav.getnchannels()
                 sample_width = wav.getsampwidth()
                 sample_rate = wav.getframerate()
+                frames = wav.readframes(wav.getnframes())
                 if channels == 1 and sample_width == 2 and sample_rate in {8000, 16000, 48000}:
                     attempts.append((
-                        "wav-lpcm",
-                        wav.readframes(wav.getnframes()),
+                        "original-wav-as-lpcm", frames,
                         {**base_params, "format": "lpcm", "sampleRateHertz": str(sample_rate)},
                     ))
                 else:
-                    log.info(
-                        "WAV из %s: channels=%s, width=%s, rate=%s; будет перекодирован",
-                        platform, channels, sample_width, sample_rate,
-                    )
+                    log.info("WAV из %s будет перекодирован: channels=%s width=%s rate=%s", platform, channels, sample_width, sample_rate)
         except (wave.Error, EOFError):
             log.warning("Некорректный WAV-файл из %s; пробую перекодировать", platform)
-    elif audio.startswith(b"OggS"):
+    elif audio.startswith(b"OggS") and len(audio) <= 1024 * 1024:
         attempts.append(("original-oggopus", audio, {**base_params, "format": "oggopus"}))
     else:
-        converted = await _convert_audio_to_oggopus(audio, platform)
-        if converted:
-            attempts.append(("converted-oggopus", converted, {**base_params, "format": "oggopus"}))
+        converted_ogg = await _convert_audio_to_oggopus(audio, platform)
+        if converted_ogg and len(converted_ogg) <= 1024 * 1024:
+            attempts.append(("converted-oggopus", converted_ogg, {**base_params, "format": "oggopus"}))
+
+    # Независимый LPCM-вариант помогает, когда исходный контейнер/кодек либо громкость мешают STT.
+    pcm = await _convert_audio_to_lpcm(audio, platform)
+    if pcm and len(pcm) <= 1024 * 1024:
+        attempts.append((
+            "normalized-lpcm-16000", pcm,
+            {**base_params, "format": "lpcm", "sampleRateHertz": "16000"},
+        ))
+
+    # Не отправляем одинаковые бинарные данные дважды.
+    unique_attempts: list[tuple[str, bytes, dict[str, str]]] = []
+    hashes: set[str] = set()
+    for attempt in attempts:
+        digest = hashlib.sha256(attempt[1]).hexdigest()
+        if digest not in hashes:
+            hashes.add(digest)
+            unique_attempts.append(attempt)
 
     async def send_stt(label: str, body: bytes, params: dict[str, str]) -> str | None:
+        if not body or len(body) > 1024 * 1024:
+            return None
         try:
             async with http.post(
                 STT_URL,
@@ -1248,49 +1368,27 @@ async def recognize_speech(audio: bytes, platform: str) -> str | None:
             ) as response:
                 data = await response.json(content_type=None)
                 if response.status >= 400:
-                    log.warning(
-                        "SpeechKit STT HTTP %s для %s (%s): %s",
-                        response.status, platform, label, str(data)[:700],
-                    )
+                    log.warning("SpeechKit STT HTTP %s для %s (%s): %s", response.status, platform, label, str(data)[:500])
                     return None
             result = str(data.get("result") or "").strip()
             if result:
-                log.info(
-                    "SpeechKit распознал аудио из %s (%s, %s символов)",
-                    platform, label, len(result),
-                )
+                log.info("SpeechKit получил вариант расшифровки: platform=%s mode=%s chars=%s", platform, label, len(result))
                 return result[:4000]
-            log.warning(
-                "SpeechKit вернул пустое распознавание для %s (%s): %s",
-                platform, label, str(data)[:500],
-            )
+            log.warning("SpeechKit вернул пустое распознавание: platform=%s mode=%s", platform, label)
             return None
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             log.exception("Ошибка запроса SpeechKit для %s (%s)", platform, label)
             return None
 
-    for label, body, params in attempts:
-        result = await send_stt(label, body, params)
-        if result:
-            return result
+    tasks = [send_stt(label, body, params) for label, body, params in unique_attempts]
+    variants = [value for value in await asyncio.gather(*tasks, return_exceptions=False) if value]
+    if reference_transcription:
+        variants.append(reference_transcription)
+    if not variants:
+        log.warning("SpeechKit не распознал аудио из %s: bytes=%s signature=%s", platform, len(audio), audio[:16].hex())
+        return None
 
-    # Резервный путь: перекодировать исходное аудио в гарантированный LPCM mono/16 kHz.
-    # Это помогает, когда MAX прислал OGG с неподходящим кодеком или нестандартным профилем.
-    pcm = await _convert_audio_to_lpcm(audio, platform)
-    if pcm:
-        result = await send_stt(
-            "fallback-lpcm-16000",
-            pcm,
-            {**base_params, "format": "lpcm", "sampleRateHertz": "16000"},
-        )
-        if result:
-            return result
-
-    log.warning(
-        "SpeechKit не смог распознать аудио из %s; исходный размер=%s байт, сигнатура=%s",
-        platform, len(audio), audio[:16].hex(),
-    )
-    return None
+    return await reconcile_voice_transcripts(variants, platform)
 
 
 def _is_allowed_max_media_url(url: str) -> bool:
@@ -1838,17 +1936,23 @@ async def handle_tg(message: Message):
     if not text and message.contact and message.contact.phone_number:
         text = f"Телефон: {message.contact.phone_number}"
     recognized_from_audio = False
-    if not text and message.voice:
-        if message.voice.duration > 30 or (message.voice.file_size and message.voice.file_size > 1024 * 1024):
-            await answer_tg(message, "Голосовое сообщение должно быть не длиннее 30 секунд и не больше 1 МБ. Можно отправить его частями или написать текстом.")
+    tg_audio = message.voice or message.audio
+    if not text and tg_audio:
+        audio_duration = getattr(tg_audio, "duration", 0) or 0
+        audio_size = getattr(tg_audio, "file_size", None)
+        if audio_duration > 30:
+            await answer_tg(message, "Голосовое сообщение должно быть не длиннее 30 секунд. Отправьте его частями или напишите текстом.")
             return
-        await message.answer("🎧 Получил голосовое сообщение. Распознаю речь…")
+        await message.answer("🎧 Получил аудио. Проверяю расшифровку…")
         try:
             audio_buffer = BytesIO()
-            await bot.download(message.voice.file_id, destination=audio_buffer)
-            text = await recognize_speech(audio_buffer.getvalue(), "Telegram") or ""
+            await bot.download(tg_audio.file_id, destination=audio_buffer)
+            audio_bytes = audio_buffer.getvalue()
+            if audio_size and audio_size > 1024 * 1024 and not audio_bytes:
+                raise ValueError("Telegram audio file is empty")
+            text = await recognize_speech(audio_bytes, "Telegram") or ""
         except Exception:
-            log.exception("Не удалось получить голосовое сообщение Telegram")
+            log.exception("Не удалось получить аудио Telegram")
             text = ""
         if not text:
             await answer_tg(message, "Не получилось разобрать голосовое сообщение. Попробуйте ещё раз или отправьте текстом.")
@@ -2220,17 +2324,23 @@ async def process_max(update: dict[str, Any]):
             if isinstance(duration, (int, float)) and duration > 30:
                 await max_send(uid, "Голосовое сообщение должно быть не длиннее 30 секунд. Отправьте его частями или напишите текстом.")
                 return
-            # Если MAX уже приложил распознанный текст к аудио, используем его.
+            # Расшифровка MAX — только дополнительная гипотеза: сначала проверяем само аудио через SpeechKit.
             platform_transcription = str(
                 audio_attachment.get("transcription")
                 or audio_payload.get("transcription")
                 or ""
             ).strip()
-            if platform_transcription:
-                text = platform_transcription[:4000]
+            audio = await download_max_voice(attachments, message_id=message_id)
+            if audio:
+                text = await recognize_speech(
+                    audio,
+                    "MAX",
+                    reference_transcription=platform_transcription or None,
+                ) or ""
             else:
-                audio = await download_max_voice(attachments, message_id=message_id)
-                text = await recognize_speech(audio, "MAX") if audio else ""
+                text = await reconcile_voice_transcripts([platform_transcription], "MAX-platform-fallback") if platform_transcription else ""
+                if text:
+                    log.warning("Для MAX не удалось получить исходное аудио; использована только расшифровка платформы")
             if not text:
                 await max_send(
                     uid,
