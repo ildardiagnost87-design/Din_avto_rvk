@@ -1148,24 +1148,50 @@ async def max_send_voice(uid: str, audio: bytes) -> bool:
             log.error("MAX audio upload: превышено число перенаправлений")
             return False
 
-        # MAX может обрабатывать медиа сразу после upload; короткая пауза снижает риск
-        # отправки токена до завершения обработки файла на стороне платформы.
-        await asyncio.sleep(0.4)
-        message_result = await max_request(
-            "POST", "/messages", params={"user_id": uid},
-            data={
-                "attachments": [{
-                    "text": "Голосовой ответ Din Auto RVK",
-                    "type": "audio",
-                    "payload": {"token": token},
-                }]
-            },
+        # MAX может принять файл, но ещё некоторое время обрабатывать его.
+        # По документации MAX в этот период POST /messages может вернуть HTTP 400.
+        # Повторяем отправку с увеличивающимися паузами, не загружая файл повторно.
+        message_payload = {
+            "attachments": [{
+                "type": "audio",
+                "payload": {"token": token},
+            }]
+        }
+        retry_delays = (0.7, 1.2, 2.0, 3.5, 5.0, 7.0)
+        last_error = None
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                message_result = await max_request(
+                    "POST", "/messages", params={"user_id": uid},
+                    data=message_payload,
+                )
+                log.info(
+                    "Голосовой ответ MAX отправлен: user_id=%s, audio_bytes=%s, attempt=%s, response_keys=%s",
+                    uid, len(audio), attempt + 1,
+                    sorted(message_result.keys()) if isinstance(message_result, dict) else [],
+                )
+                return True
+            except RuntimeError as exc:
+                last_error = exc
+                error_text = str(exc).lower()
+                # Повторяем только временную ошибку обработки вложения.
+                if "400" not in error_text or not any(
+                    marker in error_text
+                    for marker in ("вложение", "attachment", "не обработано", "не.обработано")
+                ):
+                    raise
+                if attempt >= len(retry_delays):
+                    break
+                delay = retry_delays[attempt]
+                log.warning(
+                    "MAX ещё обрабатывает аудио; повтор отправки %s/%s через %.1f сек.",
+                    attempt + 2, len(retry_delays) + 1, delay,
+                )
+                await asyncio.sleep(delay)
+
+        raise RuntimeError(
+            f"MAX не завершил обработку аудиовложения после повторных попыток: {last_error}"
         )
-        log.info(
-            "Голосовой ответ MAX отправлен: user_id=%s, audio_bytes=%s, response_keys=%s",
-            uid, len(audio), sorted(message_result.keys()) if isinstance(message_result, dict) else [],
-        )
-        return True
     except Exception:
         log.exception("Не удалось отправить голосовой ответ в MAX")
         return False
