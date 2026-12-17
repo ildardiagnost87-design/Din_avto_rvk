@@ -178,7 +178,8 @@ def owner_name_from(text: str) -> str | None:
     raw = (text or "").strip()
     patterns = [
         r"(?im)^\s*(?:имя(?:\s+владельца)?|фио|владелец(?:\s+автомобиля)?|контактное\s+лицо)\s*[:\-]\s*([^\n,;]{2,60})",
-        r"(?i)(?:меня\s+зовут|зовут)\s+([А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]*(?:\s+[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]*){0,2})",
+        r"(?i)(?:меня[ \t]+зовут|зовут|это)[ \t]+([А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]*(?:[ \t]+[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]*){0,2})",
+        r"(?i)\bя[ \t]+([А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]{1,30})(?=[,.;!?]|[ \t]+(?:владелец|телефон|машина|автомобиль)\b)",
     ]
     for pattern in patterns:
         match = re.search(pattern, raw)
@@ -190,8 +191,9 @@ def owner_name_from(text: str) -> str | None:
 
 
 def vehicle_from(text: str) -> str | None:
-    """Извлекает обязательную марку и модель из обозначенного поля."""
-    for line in (text or "").splitlines():
+    """Извлекает марку и модель из подписанного поля или обычной речи."""
+    raw = (text or "").strip()
+    for line in raw.splitlines():
         line = line.strip(" •-\t")
         match = re.match(
             r"^(?:авто(?:мобиль)?|машина|марка(?:\s+и\s+модель)?|модель)\s*[:\-]\s*(.+)$",
@@ -202,7 +204,25 @@ def vehicle_from(text: str) -> str | None:
             value = match.group(1).strip(" .;,")
             if 2 <= len(value) <= 160:
                 return value
+
+    brands = (
+        r"Lada|Лада|ВАЗ|УАЗ|ГАЗ|Toyota|Тойота|Kia|Киа|Hyundai|Хендай|Хёндай|"
+        r"Nissan|Ниссан|Renault|Рено|Volkswagen|Фольксваген|VW|Skoda|Шкода|"
+        r"Chevrolet|Шевроле|Ford|Форд|Opel|Опель|Mitsubishi|Митсубиси|Мицубиси|"
+        r"Mazda|Мазда|Honda|Хонда|BMW|БМВ|Mercedes|Мерседес|Audi|Ауди|"
+        r"Geely|Джили|Chery|Черри|Haval|Хавал|Great Wall|Грейт Волл|"
+        r"Daewoo|Дэу|Datsun|Датсун|Peugeot|Пежо|Citroen|Ситроен"
+    )
+    match = re.search(
+        rf"(?i)\b({brands})\s+([A-Za-zА-ЯЁа-яё0-9][A-Za-zА-ЯЁа-яё0-9._-]{{0,25}})",
+        raw,
+    )
+    if match:
+        value = f"{match.group(1)} {match.group(2)}".strip(" .;,")
+        if 3 <= len(value) <= 80:
+            return value
     return None
+
 
 
 def complaint_from(text: str) -> str | None:
@@ -281,6 +301,21 @@ def missing_booking_field(details: str) -> str | None:
     return None
 
 
+def missing_booking_fields(details: str) -> list[str]:
+    labels = {
+        "complaint": "описание работы/неисправности",
+        "name": "имя владельца",
+        "vehicle": "марку и модель автомобиля",
+        "phone": "номер телефона",
+    }
+    missing = []
+    if not complaint_from(details): missing.append(labels["complaint"])
+    if not owner_name_from(details): missing.append(labels["name"])
+    if not vehicle_from(details): missing.append(labels["vehicle"])
+    if not phone_from(details): missing.append(labels["phone"])
+    return missing
+
+
 def booking_question(field: str) -> str:
     prompts = {
         "complaint": "Опишите, пожалуйста, что случилось с автомобилем. Можно своими словами, переписывать по шаблону не нужно.",
@@ -346,41 +381,39 @@ async def init_db():
 
 
 async def save_lead(platform: str, user_id: str, username: str | None, details: str) -> int | None:
-    """Сохраняет заявку только при наличии жалобы, имени владельца, автомобиля и телефона."""
+    """Создаёт или обновляет заявку, включая черновик с неполными данными."""
     if pool is None:
+        log.error("Заявка не сохранена: PostgreSQL pool is None (DATABASE_URL/подключение).")
         return None
 
     phone = phone_from(details)
     name = owner_name_from(details)
     vehicle, mileage, vin = vehicle_from(details), mileage_from(details), vin_from(details)
     complaint = complaint_from(details)
-    if not phone or not name or not vehicle or not complaint:
-        log.info("Заявка не сохранена: не заполнены обязательные поля.")
-        return None
+    complete = bool(phone and name and vehicle and complaint)
+    lead_status = "new" if complete else "incomplete"
 
     try:
         async with pool.acquire() as c:
             async with c.transaction():
-                # Сначала ищем клиента по постоянному ID аккаунта в Telegram/MAX.
-                # Это позволяет сохранить историю, даже если клиент обращается повторно.
+                # Сначала ищем карточку по постоянному ID аккаунта Telegram/MAX.
                 channel_customer_id = await c.fetchval(
                     """SELECT customer_id FROM customer_channels
                        WHERE platform=$1 AND platform_user_id=$2 FOR UPDATE""",
                     platform, str(user_id)
                 )
-
-                # Затем проверяем, не зарегистрирован ли этот номер у другого клиента.
-                phone_customer_id = await c.fetchval(
-                    "SELECT id FROM customers WHERE phone_normalized=$1 FOR UPDATE", phone
-                )
+                phone_customer_id = None
+                if phone:
+                    phone_customer_id = await c.fetchval(
+                        "SELECT id FROM customers WHERE phone_normalized=$1 FOR UPDATE", phone
+                    )
 
                 if channel_customer_id:
                     cid = channel_customer_id
                     if phone_customer_id and phone_customer_id != channel_customer_id:
-                        # Не объединяем две карточки автоматически: сохраняем существующую
-                        # привязку аккаунта, чтобы случайно не смешать данные разных людей.
                         log.warning(
-                            "Номер %s уже привязан к customer_id=%s, аккаунт связан с customer_id=%s",
+                            "Номер %s уже связан с customer_id=%s, а канал — с customer_id=%s; "
+                            "не объединяю карточки автоматически.",
                             phone, phone_customer_id, channel_customer_id
                         )
                         await c.execute(
@@ -389,16 +422,19 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
                         )
                     else:
                         await c.execute(
-                            """UPDATE customers
-                               SET name=COALESCE($1,name), phone=$2, phone_normalized=$2, updated_at=NOW()
+                            """UPDATE customers SET
+                                 name=COALESCE($1,name),
+                                 phone=COALESCE($2,phone),
+                                 phone_normalized=COALESCE($2,phone_normalized),
+                                 updated_at=NOW()
                                WHERE id=$3""",
                             name, phone, cid
                         )
                 elif phone_customer_id:
                     cid = phone_customer_id
                     await c.execute(
-                        "UPDATE customers SET name=COALESCE($1,name), phone=$2, updated_at=NOW() WHERE id=$3",
-                        name, phone, cid
+                        "UPDATE customers SET name=COALESCE($1,name), updated_at=NOW() WHERE id=$2",
+                        name, cid
                     )
                 else:
                     cid = await c.fetchval(
@@ -423,14 +459,22 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
                             "SELECT id FROM vehicles WHERE customer_id=$1 AND vin=$2 ORDER BY id DESC LIMIT 1",
                             cid, vin
                         )
+                    if not existing_vehicle_id and vehicle:
+                        existing_vehicle_id = await c.fetchval(
+                            """SELECT id FROM vehicles
+                               WHERE customer_id=$1 AND LOWER(TRIM(make_model))=LOWER(TRIM($2))
+                               ORDER BY id DESC LIMIT 1""",
+                            cid, vehicle
+                        )
                     if existing_vehicle_id:
                         await c.execute(
                             """UPDATE vehicles SET
                                make_model=COALESCE($1,make_model),
-                               mileage_km=COALESCE($2,mileage_km),
+                               vin=COALESCE($2,vin),
+                               mileage_km=COALESCE($3,mileage_km),
                                updated_at=NOW()
-                               WHERE id=$3""",
-                            vehicle, mileage, existing_vehicle_id
+                               WHERE id=$4""",
+                            vehicle, vin, mileage, existing_vehicle_id
                         )
                     else:
                         await c.execute(
@@ -439,14 +483,78 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
                             cid, vehicle, vin, mileage
                         )
 
-                lead_id = await c.fetchval(
-                    "INSERT INTO leads(customer_id,platform,details,complaint) VALUES($1,$2,$3,$4) RETURNING id",
-                    cid, platform, details[:8000], complaint
+                # Пока клиент передаёт недостающие данные, обновляем его же черновик.
+                draft_id = await c.fetchval(
+                    """SELECT id FROM leads
+                       WHERE customer_id=$1 AND platform=$2 AND status='incomplete'
+                       ORDER BY created_at DESC LIMIT 1 FOR UPDATE""",
+                    cid, platform
                 )
+                if draft_id:
+                    await c.execute(
+                        """UPDATE leads SET details=$1, complaint=$2, status=$3
+                           WHERE id=$4""",
+                        details[:8000], complaint, lead_status, draft_id
+                    )
+                    lead_id = draft_id
+                else:
+                    lead_id = await c.fetchval(
+                        """INSERT INTO leads(customer_id,platform,details,complaint,status)
+                           VALUES($1,$2,$3,$4,$5) RETURNING id""",
+                        cid, platform, details[:8000], complaint, lead_status
+                    )
+        log.info(
+            "Заявка %s: lead_id=%s platform=%s user_id=%s missing=%s",
+            "завершена" if complete else "сохранена как черновик",
+            lead_id, platform, user_id,
+            [label for ok, label in ((complaint, "описание"), (name, "имя"), (vehicle, "автомобиль"), (phone, "телефон")) if not ok],
+        )
         return int(lead_id) if lead_id is not None else None
     except Exception:
-        log.exception("Ошибка сохранения заявки в PostgreSQL")
+        log.exception("Ошибка сохранения заявки/черновика в PostgreSQL")
         return None
+
+
+async def load_incomplete_lead(platform: str, user_id: str) -> str | None:
+    """Восстанавливает незавершённую заявку после перезапуска приложения."""
+    if pool is None:
+        return None
+    try:
+        async with pool.acquire() as c:
+            return await c.fetchval(
+                """SELECT l.details
+                   FROM leads l
+                   JOIN customer_channels ch ON ch.customer_id=l.customer_id
+                        AND ch.platform=l.platform
+                   WHERE l.platform=$1 AND ch.platform_user_id=$2 AND l.status='incomplete'
+                   ORDER BY l.created_at DESC LIMIT 1""",
+                platform, str(user_id)
+            )
+    except Exception:
+        log.exception("Не удалось восстановить черновик заявки: platform=%s user_id=%s", platform, user_id)
+        return None
+
+
+async def cancel_incomplete_lead(platform: str, user_id: str) -> None:
+    """Помечает незавершённый черновик отменённым, чтобы он не восстановился позднее."""
+    if pool is None:
+        return
+    try:
+        async with pool.acquire() as c:
+            await c.execute(
+                """UPDATE leads SET status='cancelled'
+                   WHERE id = (
+                     SELECT l.id FROM leads l
+                     JOIN customer_channels ch ON ch.customer_id=l.customer_id
+                          AND ch.platform=l.platform
+                     WHERE l.platform=$1 AND ch.platform_user_id=$2
+                       AND l.status='incomplete'
+                     ORDER BY l.created_at DESC LIMIT 1
+                   )""",
+                platform, str(user_id)
+            )
+    except Exception:
+        log.exception("Не удалось отменить черновик: platform=%s user_id=%s", platform, user_id)
 
 
 async def owner_only(message: Message) -> bool:
@@ -494,11 +602,14 @@ async def leads(message: Message):
         return
     out = ["Последние заявки:"]
     for r in rows:
-        status_label = (
-            f"✅ Подтверждена: {r['appointment_date']}"
-            if r['status'] == 'confirmed' and r['appointment_date']
-            else "🕓 Ожидает подтверждения"
-        )
+        if r["status"] == "incomplete":
+            status_label = "🟡 Черновик — ожидаются недостающие данные"
+        elif r["status"] == "cancelled":
+            status_label = "⛔ Отменена клиентом"
+        elif r["status"] == "confirmed" and r["appointment_date"]:
+            status_label = f"✅ Подтверждена: {r['appointment_date']}"
+        else:
+            status_label = "🕓 Ожидает подтверждения мастером"
         out.append(
             f"\n#{r['id']} {r['created_at'].astimezone().strftime('%d.%m %H:%M')} · {r['platform']}\n"
             f"{status_label}\n{r['name'] or 'Имя не указано'} · {r['phone']}\n{r['details'][:500]}"
@@ -1383,7 +1494,7 @@ async def finalize_lead_confirmation(lead_id: int, appointment_date: str):
                    WHERE l.id=$1 FOR UPDATE OF l""",
                 lead_id,
             )
-            if not row:
+            if not row or row["status"] in {"incomplete", "cancelled"}:
                 return None
             if row["status"] == "confirmed":
                 return {**dict(row), "already_confirmed": True}
@@ -1468,6 +1579,8 @@ async def handle_tg(message: Message):
     if not message.from_user:
         return
     text = (message.text or message.caption or "").strip()
+    if not text and message.contact and message.contact.phone_number:
+        text = f"Телефон: {message.contact.phone_number}"
     recognized_from_audio = False
     if not text and message.voice:
         if message.voice.duration > 30 or (message.voice.file_size and message.voice.file_size > 1024 * 1024):
@@ -1518,24 +1631,51 @@ async def handle_tg(message: Message):
         )
         return
 
+    if uid not in pending_tg:
+        saved_draft = await load_incomplete_lead("telegram", str(uid))
+        if saved_draft:
+            pending_tg.add(uid)
+            draft_tg[uid] = saved_draft
+            booking_step_tg[uid] = missing_booking_field(saved_draft) or "details"
+            log.info("Восстановлен черновик Telegram: user_id=%s", uid)
+
     if text == CANCEL:
+        await cancel_incomplete_lead("telegram", str(uid))
         pending_tg.discard(uid)
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
         booking_step_tg.pop(uid, None)
         await answer_tg(message, "Заполнение отменено.")
-    elif (recognized_from_audio and uid not in pending_tg) or text in {BOOK, MASTER} or is_booking_intent(text):
+    elif uid not in pending_tg and (recognized_from_audio or text in {BOOK, MASTER} or is_booking_intent(text)):
         log.info("Telegram booking flow started: user_id=%s, voice=%s", uid, recognized_from_audio)
         pending_tg.add(uid)
         draft_phone_tg.pop(uid, None)
-        # Распознанное голосовое сразу становится содержанием заявки.
-        # Не просим клиента повторять уже описанную работу.
         draft = text.strip() if recognized_from_audio else ""
         draft_tg[uid] = draft
         missing = missing_booking_field(draft)
         booking_step_tg[uid] = missing or "details"
         if recognized_from_audio:
-            await answer_tg(message, booking_question(missing) if missing else "Описание задания принято. Укажите недостающие данные для связи.")
+            lead_id = await save_lead("telegram", str(uid), message.from_user.username, draft)
+            if lead_id is None:
+                await answer_tg(message, "Голосовое распознано, но CRM пока не смогла записать заявку. Проверьте подключение PostgreSQL. Я сохранил текст в текущем диалоге; отправьте недостающие данные следующим сообщением.")
+                return
+            if missing:
+                who = f"@{message.from_user.username}" if message.from_user.username else str(uid)
+                await notify_owner(
+                    f"Черновая заявка №{lead_id} — требуется уточнение данных\nКанал: Telegram\nКлиент: {who}\n\n"
+                    f"Задание: {draft}\n\nCRM: черновик сохранён, подтверждать запись пока нельзя"
+                )
+                needed = ", ".join(missing_booking_fields(draft))
+                await answer_tg(message, f"📝 Черновая заявка №{lead_id} уже сохранена в CRM. Для завершения нужны: {needed}. Можно прислать всё одним сообщением или голосом.")
+            else:
+                pending_tg.discard(uid)
+                draft_tg.pop(uid, None)
+                sent = await notify_owner(
+                    f"Канал: Telegram\nКлиент: {message.from_user.username or uid}\nМарка/модель: {vehicle_from(draft)}\n"
+                    f"Вид работы: {complaint_from(draft)}\n\n{draft}\n\nCRM: сохранено",
+                    lead_id=lead_id,
+                )
+                await answer_tg(message, "Заявка сохранена в CRM и передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону." if sent else f"Заявка сохранена в CRM, но уведомление мастеру не доставлено. Позвоните мастеру: {PHONE}.")
         else:
             await answer_tg(message, booking_prompt())
     elif text == CALL:
@@ -1565,13 +1705,12 @@ async def handle_tg(message: Message):
                 "vehicle": "марку и модель автомобиля",
                 "phone": "номер телефона",
             }
-            needed = []
-            probe = details
-            if not complaint_from(probe): needed.append(missing_labels["complaint"])
-            if not owner_name_from(probe): needed.append(missing_labels["name"])
-            if not vehicle_from(probe): needed.append(missing_labels["vehicle"])
-            if not phone_from(probe): needed.append(missing_labels["phone"])
-            await answer_tg(message, "Описание задания сохранено. Чтобы не задавать вопросы по одному, отправьте одним сообщением недостающие данные: " + ", ".join(needed) + ". Можно также ответить одним голосовым сообщением.")
+            lead_id = await save_lead("telegram", str(uid), message.from_user.username, details)
+            if lead_id is None:
+                await answer_tg(message, "Я получил данные, но не смог сохранить черновик в CRM. Проверьте PostgreSQL и отправьте сообщение ещё раз.")
+                return
+            needed = missing_booking_fields(details)
+            await answer_tg(message, f"📝 Заявка №{lead_id} обновлена в CRM, статус: не завершена. Осталось указать: " + ", ".join(needed) + ". Можно отправить всё одним сообщением или голосом.")
             return
 
         final_details = details
@@ -1837,25 +1976,52 @@ async def process_max(update: dict[str, Any]):
                 return
             recognized_from_audio = True
 
+    if uid not in pending_max:
+        saved_draft = await load_incomplete_lead("max", uid)
+        if saved_draft:
+            pending_max.add(uid)
+            draft_max[uid] = saved_draft
+            booking_step_max[uid] = missing_booking_field(saved_draft) or "details"
+            log.info("Восстановлен черновик MAX: user_id=%s", uid)
+
     if text in {"/start", "Начать", "Старт"}:
         await max_send(uid, "Здравствуйте! Это Din Auto RVK 🚗\nВыберите действие или задайте вопрос.")
     elif text in {"Отмена", "0"}:
+        await cancel_incomplete_lead("max", uid)
         pending_max.discard(uid)
         draft_max.pop(uid, None)
         draft_phone_max.pop(uid, None)
         booking_step_max.pop(uid, None)
         await max_send(uid, "Заполнение отменено.")
-    elif (recognized_from_audio and uid not in pending_max) or text in {"1", BOOK, MASTER, "Записаться"} or is_booking_intent(text):
+    elif uid not in pending_max and (recognized_from_audio or text in {"1", BOOK, MASTER, "Записаться"} or is_booking_intent(text)):
         log.info("MAX booking flow started: user_id=%s, voice=%s", uid, recognized_from_audio)
         pending_max.add(uid)
         draft_phone_max.pop(uid, None)
-        # Голосовое описание работы сохраняем как жалобу/задание без повторного вопроса.
         draft = text.strip() if recognized_from_audio else ""
         draft_max[uid] = draft
         missing = missing_booking_field(draft)
         booking_step_max[uid] = missing or "details"
         if recognized_from_audio:
-            await max_send(uid, booking_question(missing) if missing else "Описание задания принято. Укажите недостающие данные для связи.", booking=True)
+            lead_id = await save_lead("max", uid, username, draft)
+            if lead_id is None:
+                await max_send(uid, "Голосовое распознано, но CRM пока не смогла записать заявку. Проверьте подключение PostgreSQL. Я сохранил текст в текущем диалоге; отправьте недостающие данные следующим сообщением.", booking=True)
+                return
+            if missing:
+                await notify_owner(
+                    f"Черновая заявка №{lead_id} — требуется уточнение данных\nКанал: MAX\nКлиент: {username or uid}\n\n"
+                    f"Задание: {draft}\n\nCRM: черновик сохранён, подтверждать запись пока нельзя"
+                )
+                needed = ", ".join(missing_booking_fields(draft))
+                await max_send(uid, f"📝 Черновая заявка №{lead_id} уже сохранена в CRM. Для завершения нужны: {needed}. Можно прислать всё одним сообщением или голосом.", booking=True)
+            else:
+                pending_max.discard(uid)
+                draft_max.pop(uid, None)
+                sent = await notify_owner(
+                    f"Канал: MAX\nКлиент: {username or uid}\nМарка/модель: {vehicle_from(draft)}\n"
+                    f"Вид работы: {complaint_from(draft)}\n\n{draft}\n\nCRM: сохранено",
+                    lead_id=lead_id,
+                )
+                await max_send(uid, "Заявка сохранена в CRM и передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону." if sent else f"Заявка сохранена в CRM, но уведомление мастеру не доставлено. Позвоните мастеру: {PHONE}.", booking=True)
         else:
             await max_send(uid, booking_prompt(), booking=True)
     elif text in {"2", CALL, "Позвонить"}:
@@ -1888,14 +2054,14 @@ async def process_max(update: dict[str, Any]):
                 "vehicle": "марку и модель автомобиля",
                 "phone": "номер телефона",
             }
-            needed = []
-            if not complaint_from(details): needed.append(missing_labels["complaint"])
-            if not owner_name_from(details): needed.append(missing_labels["name"])
-            if not vehicle_from(details): needed.append(missing_labels["vehicle"])
-            if not phone_from(details): needed.append(missing_labels["phone"])
+            lead_id = await save_lead("max", uid, username, details)
+            if lead_id is None:
+                await max_send(uid, "Я получил данные, но не смог сохранить черновик в CRM. Проверьте PostgreSQL и отправьте сообщение ещё раз.", booking=True)
+                return
+            needed = missing_booking_fields(details)
             await max_send(
                 uid,
-                "Описание задания сохранено. Чтобы не задавать вопросы по одному, отправьте одним сообщением недостающие данные: " + ", ".join(needed) + ". Можно также ответить одним голосовым сообщением.",
+                f"📝 Заявка №{lead_id} обновлена в CRM, статус: не завершена. Осталось указать: " + ", ".join(needed) + ". Можно отправить всё одним сообщением или голосом.",
                 booking=True,
             )
             return
