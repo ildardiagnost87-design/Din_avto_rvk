@@ -763,6 +763,36 @@ async def _convert_audio_to_oggopus(audio: bytes, platform: str) -> bytes | None
         return None
 
 
+async def _convert_audio_to_lpcm(audio: bytes, platform: str) -> bytes | None:
+    """Convert any FFmpeg-readable audio to mono 16 kHz signed 16-bit PCM."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        log.warning("FFmpeg не установлен: резервная конвертация аудио из %s недоступна", platform)
+        return None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            ffmpeg,
+            "-hide_banner", "-loglevel", "error",
+            "-i", "pipe:0",
+            "-ac", "1", "-ar", "16000",
+            "-f", "s16le", "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(process.communicate(audio), timeout=20)
+        if process.returncode != 0 or not stdout:
+            log.warning(
+                "FFmpeg не смог преобразовать аудио из %s в LPCM: %s",
+                platform, stderr.decode("utf-8", "replace")[:300],
+            )
+            return None
+        return stdout
+    except (OSError, asyncio.TimeoutError):
+        log.exception("Ошибка преобразования аудио из %s в LPCM", platform)
+        return None
+
+
 async def recognize_speech(audio: bytes, platform: str) -> str | None:
     """Распознаёт короткие аудио MAX/Telegram через Yandex SpeechKit STT v1."""
     if not YANDEX_API_KEY or http is None:
@@ -775,60 +805,95 @@ async def recognize_speech(audio: bytes, platform: str) -> str | None:
         log.warning("Аудио из %s больше лимита синхронного SpeechKit 1 МБ", platform)
         return None
 
-    params = {"lang": "ru-RU", "topic": "general"}
-    body = audio
-    if audio.startswith(b"OggS"):
-        params["format"] = "oggopus"
-    elif audio.startswith(b"RIFF") and audio[8:12] == b"WAVE":
-        # SpeechKit v1 accepts raw LPCM, not a WAV container.
+    folder_id = SPEECHKIT_FOLDER_ID or YANDEX_FOLDER_ID
+    base_params = {"lang": "ru-RU", "topic": "general"}
+    if folder_id:
+        base_params["folderId"] = folder_id
+
+    # MAX иногда присылает OGG-контейнер с кодеком, отличным от Opus.
+    # Один лишь заголовок OggS не гарантирует совместимость с SpeechKit.
+    attempts: list[tuple[str, bytes, dict[str, str]]] = []
+    if audio.startswith(b"RIFF") and audio[8:12] == b"WAVE":
         try:
             with wave.open(BytesIO(audio), "rb") as wav:
                 channels = wav.getnchannels()
                 sample_width = wav.getsampwidth()
                 sample_rate = wav.getframerate()
-                if channels != 1 or sample_width != 2 or sample_rate not in {8000, 16000, 48000}:
-                    log.warning(
-                        "WAV из %s имеет неподдерживаемые параметры: channels=%s, width=%s, rate=%s",
+                if channels == 1 and sample_width == 2 and sample_rate in {8000, 16000, 48000}:
+                    attempts.append((
+                        "wav-lpcm",
+                        wav.readframes(wav.getnframes()),
+                        {**base_params, "format": "lpcm", "sampleRateHertz": str(sample_rate)},
+                    ))
+                else:
+                    log.info(
+                        "WAV из %s: channels=%s, width=%s, rate=%s; будет перекодирован",
                         platform, channels, sample_width, sample_rate,
                     )
-                    return None
-                body = wav.readframes(wav.getnframes())
-            params.update({"format": "lpcm", "sampleRateHertz": str(sample_rate)})
         except (wave.Error, EOFError):
-            log.warning("Некорректный WAV-файл из %s", platform)
-            return None
+            log.warning("Некорректный WAV-файл из %s; пробую перекодировать", platform)
+    elif audio.startswith(b"OggS"):
+        attempts.append(("original-oggopus", audio, {**base_params, "format": "oggopus"}))
     else:
-        # MAX audio attachments may be MP3/M4A or another container. Convert only when
-        # the FFmpeg executable is available; otherwise return a clear diagnostic.
-        body = await _convert_audio_to_oggopus(audio, platform)
-        if not body:
-            return None
-        params["format"] = "oggopus"
+        converted = await _convert_audio_to_oggopus(audio, platform)
+        if converted:
+            attempts.append(("converted-oggopus", converted, {**base_params, "format": "oggopus"}))
 
-    try:
-        async with http.post(
-            STT_URL,
-            params=params,
-            headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"},
-            data=body,
-            timeout=35,
-        ) as response:
-            data = await response.json(content_type=None)
-            if response.status >= 400:
-                log.warning(
-                    "SpeechKit STT HTTP %s для %s: %s",
-                    response.status, platform, str(data)[:500],
+    async def send_stt(label: str, body: bytes, params: dict[str, str]) -> str | None:
+        try:
+            async with http.post(
+                STT_URL,
+                params=params,
+                headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"},
+                data=body,
+                timeout=35,
+            ) as response:
+                data = await response.json(content_type=None)
+                if response.status >= 400:
+                    log.warning(
+                        "SpeechKit STT HTTP %s для %s (%s): %s",
+                        response.status, platform, label, str(data)[:700],
+                    )
+                    return None
+            result = str(data.get("result") or "").strip()
+            if result:
+                log.info(
+                    "SpeechKit распознал аудио из %s (%s, %s символов)",
+                    platform, label, len(result),
                 )
-                return None
-        result = str(data.get("result") or "").strip()
-        if not result:
-            log.info("SpeechKit не распознал речь из %s", platform)
+                return result[:4000]
+            log.warning(
+                "SpeechKit вернул пустое распознавание для %s (%s): %s",
+                platform, label, str(data)[:500],
+            )
             return None
-        log.info("SpeechKit распознал аудио из %s (%s символов)", platform, len(result))
-        return result[:4000]
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-        log.exception("Ошибка распознавания речи из %s", platform)
-        return None
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            log.exception("Ошибка запроса SpeechKit для %s (%s)", platform, label)
+            return None
+
+    for label, body, params in attempts:
+        result = await send_stt(label, body, params)
+        if result:
+            return result
+
+    # Резервный путь: перекодировать исходное аудио в гарантированный LPCM mono/16 kHz.
+    # Это помогает, когда MAX прислал OGG с неподходящим кодеком или нестандартным профилем.
+    pcm = await _convert_audio_to_lpcm(audio, platform)
+    if pcm:
+        result = await send_stt(
+            "fallback-lpcm-16000",
+            pcm,
+            {**base_params, "format": "lpcm", "sampleRateHertz": "16000"},
+        )
+        if result:
+            return result
+
+    log.warning(
+        "SpeechKit не смог распознать аудио из %s; исходный размер=%s байт, сигнатура=%s",
+        platform, len(audio), audio[:16].hex(),
+    )
+    return None
+
 
 def _is_allowed_max_media_url(url: str) -> bool:
     parsed = urlsplit(url)
