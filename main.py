@@ -19,7 +19,11 @@ import certifi
 from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile
+from aiogram import F
+from aiogram.types import (
+    Message, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile,
+    CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+)
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -111,6 +115,7 @@ draft_phone_tg: dict[int, str] = {}
 draft_phone_max: dict[str, str] = {}
 booking_step_tg: dict[int, str] = {}
 booking_step_max: dict[str, str] = {}
+pending_owner_confirmation: dict[int, int] = {}
 history: dict[str, list[dict[str, str]]] = {}
 
 
@@ -302,6 +307,8 @@ async def init_db():
           platform TEXT NOT NULL, details TEXT NOT NULL, status TEXT DEFAULT 'new',
           created_at TIMESTAMPTZ DEFAULT NOW());
         ALTER TABLE leads ADD COLUMN IF NOT EXISTS complaint TEXT;
+        ALTER TABLE leads ADD COLUMN IF NOT EXISTS appointment_date TEXT;
+        ALTER TABLE leads ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
         ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'не указан';
         ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS next_service_date DATE;
         CREATE TABLE IF NOT EXISTS work_orders(
@@ -319,10 +326,10 @@ async def init_db():
     log.info("CRM PostgreSQL подключена, таблицы проверены.")
 
 
-async def save_lead(platform: str, user_id: str, username: str | None, details: str) -> bool:
+async def save_lead(platform: str, user_id: str, username: str | None, details: str) -> int | None:
     """Сохраняет заявку только при наличии жалобы, имени владельца, автомобиля и телефона."""
     if pool is None:
-        return False
+        return None
 
     phone = phone_from(details)
     name = owner_name_from(details)
@@ -330,7 +337,7 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
     complaint = complaint_from(details)
     if not phone or not name or not vehicle or not complaint:
         log.info("Заявка не сохранена: не заполнены обязательные поля.")
-        return False
+        return None
 
     try:
         async with pool.acquire() as c:
@@ -413,14 +420,14 @@ async def save_lead(platform: str, user_id: str, username: str | None, details: 
                             cid, vehicle, vin, mileage
                         )
 
-                await c.execute(
-                    "INSERT INTO leads(customer_id,platform,details,complaint) VALUES($1,$2,$3,$4)",
+                lead_id = await c.fetchval(
+                    "INSERT INTO leads(customer_id,platform,details,complaint) VALUES($1,$2,$3,$4) RETURNING id",
                     cid, platform, details[:8000], complaint
                 )
-        return True
+        return int(lead_id) if lead_id is not None else None
     except Exception:
         log.exception("Ошибка сохранения заявки в PostgreSQL")
-        return False
+        return None
 
 
 async def owner_only(message: Message) -> bool:
@@ -461,14 +468,22 @@ async def leads(message: Message):
         await message.answer("PostgreSQL не подключена.")
         return
     async with pool.acquire() as c:
-        rows = await c.fetch("""SELECT l.id,l.platform,l.details,l.created_at,c.name,c.phone
+        rows = await c.fetch("""SELECT l.id,l.platform,l.details,l.status,l.appointment_date,l.created_at,c.name,c.phone
           FROM leads l JOIN customers c ON c.id=l.customer_id ORDER BY l.created_at DESC LIMIT 10""")
     if not rows:
         await message.answer("Заявок пока нет.")
         return
     out = ["Последние заявки:"]
     for r in rows:
-        out.append(f"\n#{r['id']} {r['created_at'].astimezone().strftime('%d.%m %H:%M')} · {r['platform']}\n{r['name'] or 'Имя не указано'} · {r['phone']}\n{r['details'][:500]}")
+        status_label = (
+            f"✅ Подтверждена: {r['appointment_date']}"
+            if r['status'] == 'confirmed' and r['appointment_date']
+            else "🕓 Ожидает подтверждения"
+        )
+        out.append(
+            f"\n#{r['id']} {r['created_at'].astimezone().strftime('%d.%m %H:%M')} · {r['platform']}\n"
+            f"{status_label}\n{r['name'] or 'Имя не указано'} · {r['phone']}\n{r['details'][:500]}"
+        )
     await message.answer("\n".join(out)[:3900])
 
 
@@ -1262,15 +1277,141 @@ async def max_send_voice(uid: str, audio: bytes) -> bool:
         return False
 
 
-async def notify_owner(text: str) -> bool:
+async def notify_owner(text: str, lead_id: int | None = None) -> bool:
+    """Уведомляет мастера; для сохранённой заявки добавляет кнопку подтверждения."""
     if not bot or not OWNER_ID:
         return False
     try:
-        await bot.send_message(int(OWNER_ID), ("🚗 НОВАЯ ЗАЯВКА — DIN AUTO RVK\n\n" + text)[:3900])
+        reply_markup = None
+        if lead_id is not None:
+            reply_markup = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="✅ Запись подтверждена",
+                    callback_data=f"confirmlead:{int(lead_id)}",
+                )
+            ]])
+        await bot.send_message(
+            int(OWNER_ID),
+            ("🚗 НОВАЯ ЗАЯВКА — DIN AUTO RVK\n\n" + text)[:3900],
+            reply_markup=reply_markup,
+        )
         return True
     except Exception:
         log.exception("Не удалось уведомить владельца")
         return False
+
+
+async def get_lead_for_confirmation(lead_id: int):
+    if pool is None:
+        return None
+    async with pool.acquire() as c:
+        return await c.fetchrow(
+            """SELECT l.id, l.status, l.details, l.platform,
+                      ch.platform_user_id, cu.name, cu.phone
+               FROM leads l
+               JOIN customers cu ON cu.id=l.customer_id
+               LEFT JOIN LATERAL (
+                   SELECT platform_user_id FROM customer_channels
+                   WHERE customer_id=l.customer_id AND platform=l.platform
+                   ORDER BY id DESC LIMIT 1
+               ) ch ON TRUE
+               WHERE l.id=$1""",
+            lead_id,
+        )
+
+
+async def finalize_lead_confirmation(lead_id: int, appointment_date: str):
+    """Сохраняет подтверждение и возвращает канал/ID клиента для уведомления."""
+    if pool is None:
+        return None
+    async with pool.acquire() as c:
+        async with c.transaction():
+            row = await c.fetchrow(
+                """SELECT l.id, l.status, l.details, l.platform,
+                          ch.platform_user_id, cu.name, cu.phone
+                   FROM leads l
+                   JOIN customers cu ON cu.id=l.customer_id
+                   LEFT JOIN LATERAL (
+                       SELECT platform_user_id FROM customer_channels
+                       WHERE customer_id=l.customer_id AND platform=l.platform
+                       ORDER BY id DESC LIMIT 1
+                   ) ch ON TRUE
+                   WHERE l.id=$1 FOR UPDATE OF l""",
+                lead_id,
+            )
+            if not row:
+                return None
+            if row["status"] == "confirmed":
+                return {**dict(row), "already_confirmed": True}
+            await c.execute(
+                "UPDATE leads SET status='confirmed', appointment_date=$1, confirmed_at=NOW() WHERE id=$2",
+                appointment_date,
+                lead_id,
+            )
+            result = dict(row)
+            result["appointment_date"] = appointment_date
+            result["already_confirmed"] = False
+            return result
+
+
+async def send_customer_confirmation(row: Any, appointment_date: str) -> bool:
+    """Sends the confirmed appointment details back through the customer's original channel."""
+    platform = str(row["platform"] or "")
+    user_id = str(row["platform_user_id"] or "")
+    details = str(row["details"] or "")
+    vehicle = vehicle_from(details) or "не указан"
+    work = complaint_from(details) or "не указана"
+    message_text = (
+        "✅ ВАША ЗАПИСЬ ПОДТВЕРЖДЕНА — DIN AUTO RVK\n\n"
+        f"📅 Дата и время: {appointment_date}\n"
+        f"🚗 Автомобиль: {vehicle}\n"
+        f"🔧 Вид работы: {work}\n\n"
+        f"Адрес: {ADDRESS}\nТелефон: {PHONE}"
+    )
+    try:
+        if platform == "telegram" and bot and user_id.isdigit():
+            await bot.send_message(int(user_id), message_text)
+            return True
+        if platform == "max" and user_id:
+            await max_send(user_id, message_text)
+            return True
+        log.warning("Неизвестный канал клиента для подтверждения: platform=%s user_id_present=%s", platform, bool(user_id))
+        return False
+    except Exception:
+        log.exception("Не удалось отправить клиенту подтверждение записи")
+        return False
+
+
+@dp.callback_query(F.data.startswith("confirmlead:"))
+async def confirm_lead_callback(callback: CallbackQuery):
+    if not OWNER_ID or str(callback.from_user.id) != OWNER_ID:
+        await callback.answer("Нет доступа к подтверждению записи.", show_alert=True)
+        return
+    try:
+        lead_id = int((callback.data or "").split(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректный номер заявки.", show_alert=True)
+        return
+    row = await get_lead_for_confirmation(lead_id)
+    if row is None:
+        await callback.answer("Заявка не найдена или CRM недоступна.", show_alert=True)
+        return
+    if row["status"] == "confirmed":
+        await callback.answer("Эта запись уже подтверждена.", show_alert=True)
+        return
+    vehicle = vehicle_from(row["details"]) or "не указан"
+    work = complaint_from(row["details"]) or "не указана"
+    pending_owner_confirmation[callback.from_user.id] = lead_id
+    await callback.answer("Заявка выбрана")
+    if callback.message:
+        await callback.message.answer(
+            f"Подтверждение заявки №{lead_id}\n"
+            f"🚗 Марка/модель: {vehicle}\n"
+            f"🔧 Вид работы: {work}\n\n"
+            "Введите согласованные с клиентом дату и время одним сообщением.\n"
+            "Например: 22.12.2026 в 14:30\n"
+            "Или отправьте «Отмена», чтобы не подтверждать запись."
+        )
 
 
 @dp.message(CommandStart())
@@ -1304,6 +1445,33 @@ async def handle_tg(message: Message):
         return
 
     uid = message.from_user.id
+    if uid in pending_owner_confirmation:
+        if text == CANCEL or text.lower() == "отмена":
+            pending_owner_confirmation.pop(uid, None)
+            await message.answer("Подтверждение записи отменено. Заявка осталась без изменения.")
+            return
+        appointment_date = text.strip()
+        if len(appointment_date) < 4 or len(appointment_date) > 100:
+            await message.answer("Укажите дату и время понятным текстом, например: 22.12.2026 в 14:30.")
+            return
+        lead_id = pending_owner_confirmation.pop(uid)
+        confirmed = await finalize_lead_confirmation(lead_id, appointment_date)
+        if not confirmed:
+            await message.answer("Не удалось подтвердить запись: CRM недоступна или заявка не найдена.")
+            return
+        if confirmed.get("already_confirmed"):
+            await message.answer(f"Заявка №{lead_id} уже была подтверждена ранее.")
+            return
+        delivered = await send_customer_confirmation(confirmed, appointment_date)
+        vehicle = vehicle_from(confirmed["details"]) or "не указан"
+        work = complaint_from(confirmed["details"]) or "не указана"
+        await message.answer(
+            f"{'✅ Запись подтверждена, клиент уведомлён.' if delivered else '✅ Подтверждение сохранено, но сообщение клиенту не доставлено.'}\n\n"
+            f"Заявка №{lead_id}\nДата и время: {appointment_date}\n"
+            f"Марка/модель: {vehicle}\nВид работы: {work}"
+        )
+        return
+
     if text == CANCEL:
         pending_tg.discard(uid)
         draft_tg.pop(uid, None)
@@ -1345,15 +1513,19 @@ async def handle_tg(message: Message):
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
         booking_step_tg.pop(uid, None)
-        saved = await save_lead("telegram", str(uid), message.from_user.username, final_details)
+        lead_id = await save_lead("telegram", str(uid), message.from_user.username, final_details)
         who = f"@{message.from_user.username}" if message.from_user.username else str(uid)
+        vehicle = vehicle_from(final_details) or "не указан"
+        work = complaint_from(final_details) or "не указана"
         sent = await notify_owner(
-            f"Канал: Telegram\nКлиент: {who}\n\n{final_details}\n\n"
-            f"CRM: {'сохранено' if saved else 'не сохранено'}"
+            f"Канал: Telegram\nКлиент: {who}\nМарка/модель: {vehicle}\nВид работы: {work}\n\n"
+            f"{final_details}\n\nCRM: {'сохранено' if lead_id else 'не сохранено'}",
+            lead_id=lead_id,
         )
         await answer_tg(
             message,
-            "Заявка передана мастеру. Мы свяжемся с вами." if sent
+            "Заявка передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону. "
+            "После согласования даты вы получите подтверждение в боте." if sent
             else f"Не удалось передать заявку мастеру автоматически. Позвоните: {PHONE}.",
         )
     else:
@@ -1636,14 +1808,18 @@ async def process_max(update: dict[str, Any]):
         draft_max.pop(uid, None)
         draft_phone_max.pop(uid, None)
         booking_step_max.pop(uid, None)
-        saved = await save_lead("max", uid, username, final_details)
+        lead_id = await save_lead("max", uid, username, final_details)
+        vehicle = vehicle_from(final_details) or "не указан"
+        work = complaint_from(final_details) or "не указана"
         sent = await notify_owner(
-            f"Канал: MAX\nКлиент: {username or uid}\n\n{final_details}\n\n"
-            f"CRM: {'сохранено' if saved else 'не сохранено'}"
+            f"Канал: MAX\nКлиент: {username or uid}\nМарка/модель: {vehicle}\nВид работы: {work}\n\n"
+            f"{final_details}\n\nCRM: {'сохранено' if lead_id else 'не сохранено'}",
+            lead_id=lead_id,
         )
         await max_send(
             uid,
-            "Заявка передана мастеру. Мы свяжемся с вами." if sent
+            "Заявка передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону. "
+            "После согласования даты вы получите подтверждение в боте." if sent
             else f"Не удалось передать заявку автоматически. Позвоните: {PHONE}.",
         )
     else:
