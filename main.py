@@ -960,17 +960,42 @@ async def _download_max_audio_url(url: str) -> bytes | None:
                 if response.status != 200:
                     log.warning("Скачивание MAX-аудио завершилось HTTP %s", response.status)
                     return None
-                audio = await response.content.read(1024 * 1024 + 1)
-                if len(audio) > 1024 * 1024:
-                    log.warning("MAX-аудио больше лимита синхронного SpeechKit 1 МБ")
+                # Не используем StreamReader.read(max_bytes): он может вернуть только
+                # уже буферизованный фрагмент. Для OGG это обрезает файл, после чего
+                # SpeechKit возвращает пустой результат, а FFmpeg сообщает End of file.
+                expected_length = response.content_length
+                if expected_length is not None and expected_length > 1024 * 1024:
+                    log.warning(
+                        "MAX-аудио больше лимита синхронного SpeechKit 1 МБ: %s байт",
+                        expected_length,
+                    )
                     return None
+
+                chunks: list[bytes] = []
+                total_size = 0
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    total_size += len(chunk)
+                    if total_size > 1024 * 1024:
+                        log.warning("MAX-аудио больше лимита синхронного SpeechKit 1 МБ")
+                        return None
+                    chunks.append(chunk)
+
+                audio = b"".join(chunks)
                 if not audio:
                     log.warning("MAX CDN вернул пустое аудио")
                     return None
+                if expected_length is not None and len(audio) != expected_length:
+                    log.warning(
+                        "MAX CDN передал неполное аудио: получено %s из %s байт",
+                        len(audio), expected_length,
+                    )
+                    return None
+
                 content_type = response.headers.get("Content-Type", "unknown")
                 log.info(
-                    "Получено аудио MAX: %s байт, Content-Type=%s, signature=%s",
-                    len(audio), content_type, audio[:12].hex(),
+                    "Полностью скачано аудио MAX: %s байт (Content-Length=%s), "
+                    "Content-Type=%s, signature=%s",
+                    len(audio), expected_length, content_type, audio[:12].hex(),
                 )
                 return audio
         except (aiohttp.ClientError, asyncio.TimeoutError):
