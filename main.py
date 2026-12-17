@@ -872,37 +872,80 @@ def max_audio_attachment_url(attachment: dict[str, Any]) -> str:
 async def download_max_voice(
     attachments: list[dict[str, Any]], message_id: str | None = None
 ) -> bytes | None:
-    """Downloads audio attachment from MAX message_created update or GET /messages fallback."""
-    candidate_attachments = list(attachments or [])
-    has_audio_url = any(
-        is_max_audio_attachment(item) and max_audio_attachment_url(item)
-        for item in candidate_attachments
-    )
-    if not has_audio_url and message_id:
+    """Downloads an audio attachment from MAX; reloads the message if its URL is absent."""
+    candidate_attachments = [
+        item for item in (attachments or []) if isinstance(item, dict)
+    ]
+
+    def has_audio_url(items: list[dict[str, Any]]) -> bool:
+        return any(
+            is_max_audio_attachment(item) and max_audio_attachment_url(item)
+            for item in items
+        )
+
+    # MAX may omit the media URL in the webhook body but expose it in GET /messages/{mid}.
+    if not has_audio_url(candidate_attachments) and message_id:
         try:
             message_data = await max_request("GET", f"/messages/{message_id}")
+            if not isinstance(message_data, dict):
+                message_data = {}
             message = message_data.get("message") or message_data
-            body = message.get("body") or message
-            candidate_attachments = body.get("attachments") or message.get("attachments") or candidate_attachments
-            log.info("MAX audio attachment reloaded by message id")
+            if not isinstance(message, dict):
+                message = message_data
+            body = message.get("body") or {}
+            if not isinstance(body, dict):
+                body = {}
+            fetched = (
+                body.get("attachments")
+                or message.get("attachments")
+                or message_data.get("attachments")
+                or []
+            )
+            if isinstance(fetched, list) and fetched:
+                candidate_attachments = [item for item in fetched if isinstance(item, dict)]
+            log.info(
+                "MAX audio message reloaded: message_id=%s, attachment_types=%s",
+                message_id,
+                [item.get("type", "unknown") for item in candidate_attachments],
+            )
         except Exception:
-            log.exception("Не удалось получить сообщение MAX по message_id")
+            log.exception("Не удалось повторно получить сообщение MAX по message_id=%s", message_id)
             return None
 
     for attachment in candidate_attachments:
         if not is_max_audio_attachment(attachment):
             continue
+
+        payload = attachment.get("payload") or {}
+        if not isinstance(payload, dict):
+            payload = {}
         url = max_audio_attachment_url(attachment)
         if not url:
             log.warning(
-                "Вложение MAX имеет тип audio, но в нём нет payload.url (есть token=%s)",
+                "Вложение MAX типа %s не содержит payload.url; payload_keys=%s, token_present=%s",
+                attachment.get("type"),
+                sorted(payload.keys()),
                 bool(payload.get("token")),
             )
             continue
+
+        parsed = urlsplit(url)
+        log.info(
+            "MAX audio URL found: host=%s, attachment_type=%s, duration=%s, size=%s",
+            parsed.hostname or "unknown",
+            attachment.get("type"),
+            attachment.get("duration") or payload.get("duration"),
+            attachment.get("size") or payload.get("size"),
+        )
         audio = await _download_max_audio_url(url)
         if audio:
             return audio
-    log.warning("В событии MAX не удалось найти доступную ссылку на аудиовложение")
+
+    log.warning(
+        "В событии MAX не удалось получить аудиоданные; message_id=%s, attachment_types=%s",
+        message_id,
+        [item.get("type", "unknown") for item in candidate_attachments],
+    )
     return None
 
 BRAND_NAME_RE = re.compile(
@@ -1135,20 +1178,49 @@ async def max_send(uid: str, text: str, *, booking: bool = False, with_menu: boo
 
 
 def max_info(update: dict[str, Any]):
-    """Extracts sender, text, attachments and message id from official MAX Update."""
+    """Safely extracts sender, body, attachments and message ID from MAX Update."""
     msg = update.get("message") or {}
+    if not isinstance(msg, dict):
+        msg = {}
+
     body = msg.get("body") or update.get("body") or {}
+    if not isinstance(body, dict):
+        body = {}
+
     sender = msg.get("sender") or update.get("user") or update.get("sender") or {}
+    if not isinstance(sender, dict):
+        sender = {}
+
     uid = sender.get("user_id") or sender.get("id") or update.get("user_id")
-    text = (body.get("text") or msg.get("text") or msg.get("caption") or update.get("text") or "").strip()
-    attachments = body.get("attachments") or msg.get("attachments") or update.get("attachments") or []
+    raw_text = (
+        body.get("text")
+        or msg.get("text")
+        or msg.get("caption")
+        or update.get("text")
+        or ""
+    )
+    text = str(raw_text).strip()
+
+    attachments = (
+        body.get("attachments")
+        or msg.get("attachments")
+        or update.get("attachments")
+        or []
+    )
+    if not isinstance(attachments, list):
+        attachments = []
+
     message_id = body.get("mid") or msg.get("mid") or update.get("message_id")
-    username = sender.get("username") or sender.get("first_name") or sender.get("name")
+    username = (
+        sender.get("username")
+        or sender.get("first_name")
+        or sender.get("name")
+    )
     return (
         str(uid) if uid is not None else None,
         username,
-        str(text),
-        attachments if isinstance(attachments, list) else [],
+        text,
+        attachments,
         str(message_id) if message_id else None,
     )
 
@@ -1228,6 +1300,26 @@ async def process_max(update: dict[str, Any]):
             attachments = details_body.get("attachments") or message_data.get("attachments") or attachments
         except Exception:
             log.exception("Не удалось повторно получить вложения MAX")
+    if update.get("update_type") == "message_created":
+        audio_meta = []
+        for item in attachments:
+            if is_max_audio_attachment(item):
+                payload = item.get("payload") or {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                audio_meta.append({
+                    "type": item.get("type"),
+                    "url_present": bool(max_audio_attachment_url(item)),
+                    "token_present": bool(payload.get("token")),
+                    "payload_keys": sorted(payload.keys()),
+                    "duration": item.get("duration") or payload.get("duration"),
+                    "size": item.get("size") or payload.get("size"),
+                })
+        log.info(
+            "MAX message_created received: user_id=%s, message_id=%s, text_present=%s, audio=%s",
+            uid, message_id, bool(text), audio_meta,
+        )
+
     phone_from_contact = max_contact_phone(attachments)
     recognized_from_audio = False
     if not text:
@@ -1236,14 +1328,18 @@ async def process_max(update: dict[str, Any]):
             None,
         )
         if audio_attachment:
-            duration = audio_attachment.get("duration")
+            audio_payload = audio_attachment.get("payload") or {}
+            if not isinstance(audio_payload, dict):
+                audio_payload = {}
+            duration = audio_attachment.get("duration") or audio_payload.get("duration")
             if isinstance(duration, (int, float)) and duration > 30:
                 await max_send(uid, "Голосовое сообщение должно быть не длиннее 30 секунд. Отправьте его частями или напишите текстом.")
                 return
             # Если MAX уже приложил распознанный текст к аудио, используем его.
-            payload = audio_attachment.get("payload") or {}
             platform_transcription = str(
-                audio_attachment.get("transcription") or payload.get("transcription") or ""
+                audio_attachment.get("transcription")
+                or audio_payload.get("transcription")
+                or ""
             ).strip()
             if platform_transcription:
                 text = platform_transcription[:4000]
@@ -1253,8 +1349,8 @@ async def process_max(update: dict[str, Any]):
             if not text:
                 await max_send(
                     uid,
-                    "Не получилось получить или распознать аудио. Попробуйте отправить запись через скрепку как аудиофайл "
-                    "(до 30 секунд и 1 МБ) или напишите сообщение текстом."
+                    "Не получилось прочитать голосовое сообщение. Попробуйте отправить короткую запись ещё раз "
+                    "(до 30 секунд и 1 МБ) или прикрепите её через скрепку как аудиофайл. Также можно написать текстом."
                 )
                 return
             recognized_from_audio = True
@@ -1353,6 +1449,13 @@ async def startup(app: web.Application):
         except Exception:
             log.exception("Не удалось загрузить russian_trusted_root_ca.pem")
     http = aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=ctx))
+    if shutil.which("ffmpeg"):
+        log.info("FFmpeg доступен: MAX MP3/M4A можно конвертировать для SpeechKit")
+    else:
+        log.warning(
+            "FFmpeg не установлен: MAX OggOpus и совместимый WAV будут распознаваться, "
+            "но MP3/M4A требуют RAILPACK_DEPLOY_APT_PACKAGES='... ffmpeg'"
+        )
     try:
         await init_db()
     except Exception:
