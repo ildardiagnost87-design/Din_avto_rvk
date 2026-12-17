@@ -969,32 +969,69 @@ def make_tts_ssml(text: str) -> str:
 
 
 async def make_voice(text: str, audio_format: str = "oggopus") -> bytes | None:
-    if not VOICE_ENABLED or not YANDEX_API_KEY or not YANDEX_FOLDER_ID or http is None:
+    """Синтезирует речь. Для MP3 делает fallback с SSML на обычный текст."""
+    if not VOICE_ENABLED:
+        log.warning("Голосовые ответы выключены: VOICE_REPLIES_ENABLED не true")
         return None
-    try:
-        # SpeechKit API v1 expects URL-encoded form fields, not multipart/form-data.
-        # Passing a plain dict to aiohttp encodes it as application/x-www-form-urlencoded.
+    if not YANDEX_API_KEY or http is None:
+        log.warning("SpeechKit TTS недоступен: нет YANDEX_API_KEY или HTTP-сессии")
+        return None
+
+    plain_text = BRAND_NAME_RE.sub("Дин Авто эр вэ ка", (text or "")[:900])
+    requests_to_try = [
+        {"ssml": make_tts_ssml(text)},
+        {"text": plain_text},
+    ]
+    # If the caller explicitly configured a folder for a user-account key, pass it.
+    for request_index, text_field in enumerate(requests_to_try, start=1):
         fields = {
-            "ssml": make_tts_ssml(text),
+            **text_field,
             "lang": "ru-RU",
             "voice": TTS_VOICE,
             "format": audio_format,
         }
-        # For a service-account API key, folderId is not sent unless explicitly configured.
         if SPEECHKIT_FOLDER_ID:
             fields["folderId"] = SPEECHKIT_FOLDER_ID
-        async with http.post(
-            TTS_URL,
-            data=fields,
-            headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"},
-            timeout=35,
-        ) as r:
-            audio = await r.read()
-            if r.status < 400 and audio and (audio_format != "oggopus" or audio.startswith(b"OggS")):
-                return audio
-            log.warning("SpeechKit TTS ответ %s: %s", r.status, audio[:250])
-    except Exception:
-        log.exception("Ошибка SpeechKit TTS")
+        try:
+            async with http.post(
+                TTS_URL,
+                data=fields,
+                headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"},
+                timeout=35,
+            ) as response:
+                audio = await response.read()
+                if response.status >= 400:
+                    log.warning(
+                        "SpeechKit TTS HTTP %s (попытка %s/%s, format=%s): %s",
+                        response.status, request_index, len(requests_to_try), audio_format,
+                        audio[:350],
+                    )
+                    continue
+
+                if audio_format == "oggopus":
+                    valid_audio = audio.startswith(b"OggS")
+                elif audio_format == "mp3":
+                    valid_audio = (
+                        audio.startswith(b"ID3")
+                        or (len(audio) > 1 and audio[0] == 0xFF and (audio[1] & 0xE0) == 0xE0)
+                    )
+                else:
+                    valid_audio = bool(audio)
+
+                if valid_audio:
+                    log.info(
+                        "SpeechKit TTS готов: format=%s, bytes=%s, attempt=%s",
+                        audio_format, len(audio), request_index,
+                    )
+                    return audio
+                log.warning(
+                    "SpeechKit TTS вернул неаудиоданные: format=%s, bytes=%s, content-type=%s, body=%s",
+                    audio_format, len(audio), response.headers.get("Content-Type", "unknown"), audio[:250],
+                )
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            log.exception("Сетевая ошибка SpeechKit TTS (format=%s)", audio_format)
+        except Exception:
+            log.exception("Ошибка SpeechKit TTS (format=%s)", audio_format)
     return None
 
 
@@ -1010,31 +1047,99 @@ async def answer_tg(message: Message, text: str, *, with_menu: bool = True):
 
 
 async def max_send_voice(uid: str, audio: bytes) -> bool:
-    """Загружает аудио в MAX и отправляет его как аудиовложение."""
-    if not MAX_TOKEN or http is None or not audio:
+    """Загружает MP3 в MAX по официальной схеме /uploads -> upload URL -> /messages."""
+    if not MAX_TOKEN:
+        log.error("Не отправлен голос в MAX: переменная MAX_BOT_TOKEN отсутствует")
         return False
+    if http is None:
+        log.error("Не отправлен голос в MAX: HTTP-сессия не создана")
+        return False
+    if not audio:
+        log.error("Не отправлен голос в MAX: SpeechKit вернул пустой аудиофайл")
+        return False
+
     try:
+        # MAX выдаёт URL и token отдельным запросом; один URL рассчитан на один файл.
         upload_info = await max_request("POST", "/uploads", params={"type": "audio"})
-        upload_url = str(upload_info.get("url") or "")
-        token = upload_info.get("token")
-        parsed = urlsplit(upload_url)
-        host = (parsed.hostname or "").lower()
-        allowed = host == "okcdn.ru" or host.endswith(".okcdn.ru") or host == "oneme.ru" or host.endswith(".oneme.ru")
-        if parsed.scheme != "https" or not allowed or not token:
-            log.warning("MAX вернул некорректный URL/токен для загрузки аудио")
+        upload_url = str(upload_info.get("url") or "").strip()
+        token = str(upload_info.get("token") or "").strip()
+        if not upload_url or not token:
+            log.error(
+                "MAX /uploads не вернул обязательные url/token: url_present=%s, token_present=%s, response_keys=%s",
+                bool(upload_url), bool(token), sorted(upload_info.keys()),
+            )
+            return False
+        if not _is_allowed_max_media_url(upload_url):
+            log.error("MAX /uploads вернул неподдерживаемый или небезопасный upload URL")
             return False
 
-        form = aiohttp.FormData()
-        form.add_field("data", audio, filename="din-auto-rvk.mp3", content_type="audio/mpeg")
-        async with http.post(upload_url, data=form, allow_redirects=False, timeout=40) as response:
-            upload_result = await response.text()
-            if response.status >= 400 or "<retval>1</retval>" not in upload_result:
-                log.warning("Не удалось загрузить аудио в MAX: HTTP %s: %s", response.status, upload_result[:300])
+        current_url = upload_url
+        upload_result = ""
+        uploaded = False
+        for redirect_number in range(4):
+            if not _is_allowed_max_media_url(current_url):
+                log.error("MAX audio upload redirect ведёт на недоверенный хост")
                 return False
+            form = aiohttp.FormData()
+            form.add_field(
+                "data", audio,
+                filename="din-auto-rvk.mp3",
+                content_type="audio/mpeg",
+            )
+            async with http.post(
+                current_url,
+                data=form,
+                allow_redirects=False,
+                timeout=40,
+            ) as response:
+                upload_result = await response.text()
+                if response.status in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("Location")
+                    if not location:
+                        log.error("MAX audio upload вернул redirect без Location")
+                        return False
+                    current_url = urljoin(current_url, location)
+                    continue
+                if response.status < 200 or response.status >= 300:
+                    log.error(
+                        "MAX audio upload завершился HTTP %s: %s",
+                        response.status, upload_result[:500],
+                    )
+                    return False
+                uploaded = bool(re.search(r"<retval>\s*1\s*</retval>", upload_result, re.I))
+                if not uploaded:
+                    try:
+                        upload_json = json.loads(upload_result)
+                        uploaded = str(upload_json.get("retval", "")) == "1"
+                    except (json.JSONDecodeError, AttributeError):
+                        uploaded = False
+                if not uploaded:
+                    log.error(
+                        "MAX принял HTTP-запрос, но не подтвердил загрузку аудио: %s",
+                        upload_result[:500],
+                    )
+                    return False
+                break
+        if not uploaded:
+            log.error("MAX audio upload: превышено число перенаправлений")
+            return False
 
-        await max_request(
+        # MAX может обрабатывать медиа сразу после upload; короткая пауза снижает риск
+        # отправки токена до завершения обработки файла на стороне платформы.
+        await asyncio.sleep(0.4)
+        message_result = await max_request(
             "POST", "/messages", params={"user_id": uid},
-            data={"attachments": [{"type": "audio", "payload": {"token": token}}]},
+            data={
+                "attachments": [{
+                    "text": "Голосовой ответ Din Auto RVK",
+                    "type": "audio",
+                    "payload": {"token": token},
+                }]
+            },
+        )
+        log.info(
+            "Голосовой ответ MAX отправлен: user_id=%s, audio_bytes=%s, response_keys=%s",
+            uid, len(audio), sorted(message_result.keys()) if isinstance(message_result, dict) else [],
         )
         return True
     except Exception:
@@ -1166,15 +1271,26 @@ def max_keyboard(booking: bool = False) -> list[dict[str, Any]]:
 
 
 async def max_send(uid: str, text: str, *, booking: bool = False, with_menu: bool = True):
-    """Отправляет в MAX текстовый ответ и следом его голосовую версию."""
+    """Отправляет в MAX текст и затем пытается отправить его голосовую версию."""
     data: dict[str, Any] = {"text": text}
     if with_menu:
         data["attachments"] = max_keyboard(booking=booking)
     await max_request("POST", "/messages", params={"user_id": uid}, data=data)
 
+    if not VOICE_ENABLED:
+        log.warning("MAX voice skipped: VOICE_REPLIES_ENABLED выключен")
+        return
     audio = await make_voice(text, "mp3")
-    if audio:
-        await max_send_voice(uid, audio)
+    if not audio:
+        log.error(
+            "MAX voice skipped: SpeechKit не сформировал MP3. Проверьте YANDEX_API_KEY, "
+            "YANDEX_FOLDER_ID и ошибки SpeechKit TTS в логах выше."
+        )
+        return
+    sent = await max_send_voice(uid, audio)
+    if not sent:
+        log.error("MAX voice upload/send failed: MP3 generated (%s bytes), but MAX did not accept it", len(audio))
+
 
 
 def max_info(update: dict[str, Any]):
