@@ -254,14 +254,6 @@ def vin_from(text: str) -> str | None:
     return m.group() if m else None
 
 
-def vehicle_from(text: str) -> str | None:
-    for line in text.splitlines():
-        line = line.strip(" •-\t")
-        if re.search(r"(авто|автомобил|машин|марка|модель)", line, re.I):
-            return re.sub(r"^(авто(?:мобиль)?|машина|марка(?: и модель)?)\s*[:\-]?\s*", "", line, flags=re.I)[:160]
-    return None
-
-
 async def init_db():
     global pool
     if not DATABASE_URL:
