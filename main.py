@@ -7,9 +7,11 @@ from io import BytesIO
 import logging
 import os
 import re
+import shutil
 import ssl
+import wave
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 import asyncpg
@@ -83,6 +85,8 @@ draft_tg: dict[int, str] = {}
 draft_max: dict[str, str] = {}
 draft_phone_tg: dict[int, str] = {}
 draft_phone_max: dict[str, str] = {}
+booking_step_tg: dict[int, str] = {}
+booking_step_max: dict[str, str] = {}
 history: dict[str, list[dict[str, str]]] = {}
 
 
@@ -101,13 +105,20 @@ def keyboard():
 
 def booking_prompt():
     return (
-        "Чтобы оформить заявку, нужны всего две вещи:\n"
+        "Чтобы оформить заявку, нужны четыре обязательных пункта:\n"
         "1. Что случилось с автомобилем — опишите своими словами.\n"
-        "2. Номер телефона для связи — обязательно.\n\n"
-        "Можно отправить описание и телефон одним сообщением. Если сначала отправите только описание, "
-        "я сохраню его и отдельно попрошу номер. Переписывать жалобу по шаблону не нужно.\n\n"
-        "Марку и модель, имя, пробег и VIN можно добавить, если удобно.\n"
-        "Пример: Lada Vesta, стук спереди на неровностях. Телефон: +7XXXXXXXXXX\n\n"
+        "2. Имя владельца автомобиля.\n"
+        "3. Марка и модель автомобиля.\n"
+        "4. Номер телефона для связи.\n\n"
+        "Можно отправить всё одним сообщением или отвечать по очереди. "
+        "Я сохраню уже полученные сведения и буду спрашивать только то, чего не хватает.\n\n"
+        "Пример одним сообщением:\n"
+        "Имя владельца: Иван\n"
+        "Автомобиль: Lada Vesta\n"
+        "Жалоба: стучит спереди на неровностях\n"
+        "Телефон: +7XXXXXXXXXX\n\n"
+        "Жалобу не нужно переписывать по шаблону — опишите неисправность как удобно. "
+        "Пробег и VIN можно добавить по желанию.\n\n"
         "Отправляя заявку, вы подтверждаете использование указанных данных для связи по заявке "
         "и ведения истории обращений Din Auto RVK. Не отправляйте лишние персональные данные."
     )
@@ -133,29 +144,104 @@ def mileage_from(text: str) -> int | None:
     return n if n <= 2_000_000 else None
 
 
-def complaint_from(text: str) -> str | None:
-    """Извлекает жалобу или принимает свободное описание клиента без шаблона."""
+def owner_name_from(text: str) -> str | None:
+    """Извлекает имя владельца из явно обозначенного поля или фразы «меня зовут»."""
     raw = (text or "").strip()
-    pattern = r"(?:жалоба(?:\s+клиента)?|проблема|неисправность|что\s+случилось|что\s+беспокоит|суть\s+обращения)\s*[:\-]\s*([^\n]+)"
+    patterns = [
+        r"(?im)^\s*(?:имя(?:\s+владельца)?|фио|владелец(?:\s+автомобиля)?|контактное\s+лицо)\s*[:\-]\s*([^\n,;]{2,60})",
+        r"(?i)(?:меня\s+зовут|зовут)\s+([А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]*(?:\s+[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z-]*){0,2})",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, raw)
+        if match:
+            value = match.group(1).strip(" .;,:")
+            if 2 <= len(value) <= 60:
+                return value
+    return None
+
+
+def vehicle_from(text: str) -> str | None:
+    """Извлекает обязательную марку и модель из обозначенного поля."""
+    for line in (text or "").splitlines():
+        line = line.strip(" •-\t")
+        match = re.match(
+            r"^(?:авто(?:мобиль)?|машина|марка(?:\s+и\s+модель)?|модель)\s*[:\-]\s*(.+)$",
+            line,
+            re.IGNORECASE,
+        )
+        if match:
+            value = match.group(1).strip(" .;,")
+            if 2 <= len(value) <= 160:
+                return value
+    return None
+
+
+def complaint_from(text: str) -> str | None:
+    """Извлекает жалобу; остальные поля заявки не принимает за неисправность."""
+    raw = (text or "").strip()
+    pattern = r"(?im)^\s*(?:жалоба(?:\s+клиента)?|проблема|неисправность|что\s+случилось|что\s+беспокоит|суть\s+обращения)\s*[:\-]\s*([^\n]+)"
     match = re.search(pattern, raw, re.I)
     if match:
-        value = re.sub(r"\+?\d[\d\s().-]{8,}\d", " ", match.group(1))
-        value = value.strip(" .;,")
-        if len(value) >= 3:
-            return value[:1000]
+        value = re.sub(r"\+?\d[\d\s().-]{8,}\d", " ", match.group(1)).strip(" .;,")
+        return value[:1000] if len(value) >= 3 else None
 
     kept = []
+    field_line = re.compile(
+        r"^(?:имя(?:\s+владельца)?|фио|владелец(?:\s+автомобиля)?|контактное\s+лицо|"
+        r"меня\s+зовут|зовут|телефон|номер|авто(?:мобиль)?|машина|марка(?:\s+и\s+модель)?|"
+        r"модель|пробег|одометр|vin)\s*[:\-]",
+        re.IGNORECASE,
+    )
     for line in raw.splitlines():
         line = line.strip()
-        if not line:
-            continue
-        if re.match(r"^(?:имя|меня зовут|зовут|телефон|номер|авто(?:мобиль)?|машина|марка|модель|пробег|одометр|vin)\s*[:\-]", line, re.I):
+        if not line or field_line.match(line):
             continue
         line = re.sub(r"\+?\d[\d\s().-]{8,}\d", " ", line).strip(" .;,")
         if line:
             kept.append(line)
     value = " ".join(kept).strip(" .;,")
     return value[:1000] if len(value) >= 3 else None
+
+
+def label_booking_reply(text: str, step: str) -> str:
+    """Если бот ждёт одно поле, помечает короткий ответ нужным названием поля."""
+    value = (text or "").strip()
+    if not value:
+        return value
+    if step == "name" and not owner_name_from(value):
+        return f"Имя владельца: {value}"
+    if step == "vehicle" and not vehicle_from(value):
+        return f"Автомобиль: {value}"
+    if step == "complaint" and not complaint_from(value):
+        if not (phone_from(value) or owner_name_from(value) or vehicle_from(value)):
+            return f"Жалоба: {value}"
+    if step == "phone" and phone_from(value) and not re.search(r"(?i)телефон\s*[:\-]", value):
+        return f"Телефон: {phone_from(value)}"
+    return value
+
+
+def missing_booking_field(details: str) -> str | None:
+    """Возвращает первое обязательное поле, которого не хватает в заявке."""
+    if not complaint_from(details):
+        return "complaint"
+    if not owner_name_from(details):
+        return "name"
+    if not vehicle_from(details):
+        return "vehicle"
+    if not phone_from(details):
+        return "phone"
+    return None
+
+
+def booking_question(field: str) -> str:
+    prompts = {
+        "complaint": "Опишите, пожалуйста, что случилось с автомобилем. Можно своими словами, переписывать по шаблону не нужно.",
+        "name": "Как зовут владельца автомобиля? Напишите имя и, при желании, фамилию.",
+        "vehicle": "Укажите марку и модель автомобиля, например: Lada Vesta или Toyota Camry.",
+        "phone": "Для завершения заявки нужен номер телефона владельца в формате +7XXXXXXXXXX.",
+    }
+    return prompts[field]
+
 
 
 def append_phone_to_draft(draft: str, phone: str) -> str:
@@ -218,19 +304,17 @@ async def init_db():
 
 
 async def save_lead(platform: str, user_id: str, username: str | None, details: str) -> bool:
-    """Сохраняет заявку только с телефоном; повторные обращения связывает с карточкой клиента."""
+    """Сохраняет заявку только при наличии жалобы, имени владельца, автомобиля и телефона."""
     if pool is None:
         return False
 
     phone = phone_from(details)
-    if not phone:
-        log.info("Заявка не сохранена: обязательный телефон отсутствует.")
-        return False
-
-    nm = re.search(r"(?:имя|меня зовут|зовут)\s*[:\-]?\s*([^\n,;]{2,60})", details, re.I)
-    name = nm.group(1).strip() if nm else None
+    name = owner_name_from(details)
     vehicle, mileage, vin = vehicle_from(details), mileage_from(details), vin_from(details)
-    complaint = complaint_from(details) or details.strip()[:1000]
+    complaint = complaint_from(details)
+    if not phone or not name or not vehicle or not complaint:
+        log.info("Заявка не сохранена: не заполнены обязательные поля.")
+        return False
 
     try:
         async with pool.acquire() as c:
@@ -629,68 +713,205 @@ async def ask_ai(text: str, key: str) -> str:
         return f"Консультант временно недоступен. Позвоните: {PHONE}."
 
 
+async def _convert_audio_to_oggopus(audio: bytes, platform: str) -> bytes | None:
+    """Convert MP3/M4A or other FFmpeg-readable audio to OggOpus when FFmpeg exists."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        log.warning(
+            "Для аудио из %s нужен FFmpeg: входной файл не OggOpus/WAV, а FFmpeg не установлен",
+            platform,
+        )
+        return None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            ffmpeg,
+            "-hide_banner", "-loglevel", "error",
+            "-i", "pipe:0",
+            "-ac", "1", "-ar", "48000",
+            "-c:a", "libopus", "-b:a", "32k",
+            "-f", "ogg", "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(process.communicate(audio), timeout=20)
+        if process.returncode != 0 or not stdout.startswith(b"OggS"):
+            log.warning(
+                "FFmpeg не смог подготовить аудио из %s: %s",
+                platform, stderr.decode("utf-8", "replace")[:300],
+            )
+            return None
+        return stdout
+    except (OSError, asyncio.TimeoutError):
+        log.exception("Ошибка конвертации аудио из %s", platform)
+        return None
+
+
 async def recognize_speech(audio: bytes, platform: str) -> str | None:
-    """Распознаёт короткое русское Ogg/Opus-аудио через Yandex SpeechKit."""
+    """Распознаёт короткие аудио MAX/Telegram через Yandex SpeechKit STT v1."""
     if not YANDEX_API_KEY or http is None:
         log.warning("SpeechKit STT недоступен: нет API-ключа или HTTP-сессии")
         return None
-    if not audio or len(audio) > 1024 * 1024:
-        log.warning("Аудио из %s пустое или больше 1 МБ", platform)
+    if not audio:
+        log.warning("Получено пустое аудио из %s", platform)
         return None
-    if not audio.startswith(b"OggS"):
-        log.warning("Аудио из %s не в формате Ogg/Opus", platform)
+    if len(audio) > 1024 * 1024:
+        log.warning("Аудио из %s больше лимита синхронного SpeechKit 1 МБ", platform)
         return None
+
+    params = {"lang": "ru-RU", "topic": "general"}
+    body = audio
+    if audio.startswith(b"OggS"):
+        params["format"] = "oggopus"
+    elif audio.startswith(b"RIFF") and audio[8:12] == b"WAVE":
+        # SpeechKit v1 accepts raw LPCM, not a WAV container.
+        try:
+            with wave.open(BytesIO(audio), "rb") as wav:
+                channels = wav.getnchannels()
+                sample_width = wav.getsampwidth()
+                sample_rate = wav.getframerate()
+                if channels != 1 or sample_width != 2 or sample_rate not in {8000, 16000, 48000}:
+                    log.warning(
+                        "WAV из %s имеет неподдерживаемые параметры: channels=%s, width=%s, rate=%s",
+                        platform, channels, sample_width, sample_rate,
+                    )
+                    return None
+                body = wav.readframes(wav.getnframes())
+            params.update({"format": "lpcm", "sampleRateHertz": str(sample_rate)})
+        except (wave.Error, EOFError):
+            log.warning("Некорректный WAV-файл из %s", platform)
+            return None
+    else:
+        # MAX audio attachments may be MP3/M4A or another container. Convert only when
+        # the FFmpeg executable is available; otherwise return a clear diagnostic.
+        body = await _convert_audio_to_oggopus(audio, platform)
+        if not body:
+            return None
+        params["format"] = "oggopus"
+
     try:
         async with http.post(
             STT_URL,
-            params={"lang": "ru-RU", "topic": "general", "format": "oggopus"},
+            params=params,
             headers={"Authorization": f"Api-Key {YANDEX_API_KEY}"},
-            data=audio,
+            data=body,
             timeout=35,
         ) as response:
             data = await response.json(content_type=None)
             if response.status >= 400:
-                log.warning("SpeechKit STT HTTP %s для %s: %s", response.status, platform, str(data)[:500])
+                log.warning(
+                    "SpeechKit STT HTTP %s для %s: %s",
+                    response.status, platform, str(data)[:500],
+                )
                 return None
         result = str(data.get("result") or "").strip()
-        return result[:4000] or None
+        if not result:
+            log.info("SpeechKit не распознал речь из %s", platform)
+            return None
+        log.info("SpeechKit распознал аудио из %s (%s символов)", platform, len(result))
+        return result[:4000]
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         log.exception("Ошибка распознавания речи из %s", platform)
         return None
 
+def _is_allowed_max_media_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    allowed_host = (
+        host == "okcdn.ru" or host.endswith(".okcdn.ru")
+        or host == "oneme.ru" or host.endswith(".oneme.ru")
+    )
+    return parsed.scheme == "https" and allowed_host and not parsed.username and not parsed.password
 
-async def download_max_voice(attachments: list[dict[str, Any]]) -> bytes | None:
-    """Скачивает аудиовложение MAX с официальных CDN-доменов."""
+
+async def _download_max_audio_url(url: str) -> bytes | None:
+    """Download MAX audio only from trusted HTTPS CDN hosts, validating every redirect."""
     if http is None:
         return None
-    for attachment in attachments or []:
-        if attachment.get("type") != "audio":
-            continue
-        payload = attachment.get("payload") or {}
-        url = str(payload.get("url") or "").strip()
-        if not url:
-            continue
-        parsed = urlsplit(url)
-        host = (parsed.hostname or "").lower()
-        allowed = host == "okcdn.ru" or host.endswith(".okcdn.ru") or host == "oneme.ru" or host.endswith(".oneme.ru")
-        if parsed.scheme != "https" or not allowed:
+    current_url = url
+    for _ in range(4):
+        if not _is_allowed_max_media_url(current_url):
             log.warning("Отклонена ссылка на MAX-аудио с недоверенного адреса")
             return None
         try:
-            async with http.get(url, allow_redirects=False, timeout=25) as response:
+            async with http.get(current_url, allow_redirects=False, timeout=25) as response:
+                if response.status in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("Location")
+                    if not location:
+                        log.warning("MAX CDN вернул перенаправление без Location")
+                        return None
+                    current_url = urljoin(current_url, location)
+                    continue
                 if response.status != 200:
                     log.warning("Скачивание MAX-аудио завершилось HTTP %s", response.status)
                     return None
                 audio = await response.content.read(1024 * 1024 + 1)
                 if len(audio) > 1024 * 1024:
-                    log.warning("MAX-аудио больше лимита SpeechKit 1 МБ")
+                    log.warning("MAX-аудио больше лимита синхронного SpeechKit 1 МБ")
                     return None
+                if not audio:
+                    log.warning("MAX CDN вернул пустое аудио")
+                    return None
+                content_type = response.headers.get("Content-Type", "unknown")
+                log.info(
+                    "Получено аудио MAX: %s байт, Content-Type=%s, signature=%s",
+                    len(audio), content_type, audio[:12].hex(),
+                )
                 return audio
         except (aiohttp.ClientError, asyncio.TimeoutError):
             log.exception("Не удалось скачать входящее аудио MAX")
             return None
+    log.warning("Слишком много перенаправлений при скачивании MAX-аудио")
     return None
 
+
+def max_audio_attachment_url(attachment: dict[str, Any]) -> str:
+    payload = attachment.get("payload") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    return str(
+        payload.get("url")
+        or attachment.get("url")
+        or payload.get("download_url")
+        or ""
+    ).strip()
+
+
+async def download_max_voice(
+    attachments: list[dict[str, Any]], message_id: str | None = None
+) -> bytes | None:
+    """Downloads audio attachment from MAX message_created update or GET /messages fallback."""
+    candidate_attachments = list(attachments or [])
+    has_audio_url = any(
+        is_max_audio_attachment(item) and max_audio_attachment_url(item)
+        for item in candidate_attachments
+    )
+    if not has_audio_url and message_id:
+        try:
+            message_data = await max_request("GET", f"/messages/{message_id}")
+            message = message_data.get("message") or message_data
+            body = message.get("body") or message
+            candidate_attachments = body.get("attachments") or message.get("attachments") or candidate_attachments
+            log.info("MAX audio attachment reloaded by message id")
+        except Exception:
+            log.exception("Не удалось получить сообщение MAX по message_id")
+            return None
+
+    for attachment in candidate_attachments:
+        if not is_max_audio_attachment(attachment):
+            continue
+        url = max_audio_attachment_url(attachment)
+        if not url:
+            log.warning(
+                "Вложение MAX имеет тип audio, но в нём нет payload.url (есть token=%s)",
+                bool(payload.get("token")),
+            )
+            continue
+        audio = await _download_max_audio_url(url)
+        if audio:
+            return audio
+    log.warning("В событии MAX не удалось найти доступную ссылку на аудиовложение")
+    return None
 
 BRAND_NAME_RE = re.compile(
     r"(?<![\w])(?:din\s+auto\s+rvk|дин\s+авто\s+рвк)(?![\w])",
@@ -832,11 +1053,13 @@ async def handle_tg(message: Message):
         pending_tg.discard(uid)
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
+        booking_step_tg.pop(uid, None)
         await answer_tg(message, "Заполнение отменено.")
     elif text in {BOOK, MASTER}:
         pending_tg.add(uid)
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
+        booking_step_tg[uid] = "details"
         await answer_tg(message, booking_prompt())
     elif text == CALL:
         await answer_tg(message, f"Позвонить мастеру: {PHONE}")
@@ -847,40 +1070,37 @@ async def handle_tg(message: Message):
     elif text == ADDRESS_BTN:
         await answer_tg(message, f"Адрес: {ADDRESS}\nТелефон: {PHONE}")
     elif uid in pending_tg:
+        step = booking_step_tg.get(uid, "details")
+        incoming = label_booking_reply(text, step)
         draft = draft_tg.get(uid, "")
-        phone = phone_from(text) or draft_phone_tg.get(uid)
-        complaint = complaint_from(text)
+        details = "\n".join(part for part in (draft, incoming) if part).strip()
+        phone = phone_from(details) or draft_phone_tg.get(uid)
+        if phone and not phone_from(details):
+            details = append_phone_to_draft(details, phone)
+        draft_tg[uid] = details
 
-        if not draft and complaint:
-            draft_tg[uid] = text.strip()
-            draft = draft_tg[uid]
-        elif not draft and phone and not complaint:
-            draft_phone_tg[uid] = phone
-            await answer_tg(message, "Номер сохранил. Теперь опишите, что случилось с автомобилем — своими словами.")
-            return
-        elif not draft:
-            await answer_tg(message, "Опишите, что случилось с автомобилем. Можно своими словами, переписывать по шаблону не нужно.")
-            return
-        elif complaint and not phone:
-            # Сохраняем дополнительные сведения клиента, пока ждём номер.
-            draft_tg[uid] = f"{draft}\n{text.strip()}"
-            await answer_tg(message, "Описание дополнил. Для завершения заявки отправьте номер телефона в формате +7XXXXXXXXXX.")
+        missing = missing_booking_field(details)
+        if missing:
+            booking_step_tg[uid] = missing
+            await answer_tg(message, booking_question(missing))
             return
 
-        if not phone:
-            await answer_tg(message, "Описание сохранил. Для завершения заявки нужен номер телефона: +7XXXXXXXXXX.")
-            return
-
-        final_details = draft
-        if not phone_from(final_details):
-            final_details = append_phone_to_draft(final_details, phone)
+        final_details = details
         pending_tg.discard(uid)
         draft_tg.pop(uid, None)
         draft_phone_tg.pop(uid, None)
+        booking_step_tg.pop(uid, None)
         saved = await save_lead("telegram", str(uid), message.from_user.username, final_details)
         who = f"@{message.from_user.username}" if message.from_user.username else str(uid)
-        sent = await notify_owner(f"Канал: Telegram\nКлиент: {who}\n\n{final_details}\n\nCRM: {'сохранено' if saved else 'не сохранено'}")
-        await answer_tg(message, "Заявка передана мастеру. Мы свяжемся с вами." if sent else f"Не удалось передать заявку мастеру автоматически. Позвоните: {PHONE}.")
+        sent = await notify_owner(
+            f"Канал: Telegram\nКлиент: {who}\n\n{final_details}\n\n"
+            f"CRM: {'сохранено' if saved else 'не сохранено'}"
+        )
+        await answer_tg(
+            message,
+            "Заявка передана мастеру. Мы свяжемся с вами." if sent
+            else f"Не удалось передать заявку мастеру автоматически. Позвоните: {PHONE}.",
+        )
     else:
         await answer_tg(message, await ask_ai(text, f"tg:{uid}"))
 
@@ -923,13 +1143,47 @@ async def max_send(uid: str, text: str, *, booking: bool = False, with_menu: boo
 
 
 def max_info(update: dict[str, Any]):
+    """Extracts sender, text, attachments and message id from official MAX Update."""
     msg = update.get("message") or {}
-    body = msg.get("body") or {}
-    sender = msg.get("sender") or update.get("user") or {}
-    uid = sender.get("user_id") or sender.get("id")
-    text = (body.get("text") or msg.get("text") or msg.get("caption") or "").strip()
-    attachments = body.get("attachments") or msg.get("attachments") or []
-    return (str(uid) if uid is not None else None, sender.get("username") or sender.get("first_name") or sender.get("name"), str(text), attachments)
+    body = msg.get("body") or update.get("body") or {}
+    sender = msg.get("sender") or update.get("user") or update.get("sender") or {}
+    uid = sender.get("user_id") or sender.get("id") or update.get("user_id")
+    text = (body.get("text") or msg.get("text") or msg.get("caption") or update.get("text") or "").strip()
+    attachments = body.get("attachments") or msg.get("attachments") or update.get("attachments") or []
+    message_id = body.get("mid") or msg.get("mid") or update.get("message_id")
+    username = sender.get("username") or sender.get("first_name") or sender.get("name")
+    return (
+        str(uid) if uid is not None else None,
+        username,
+        str(text),
+        attachments if isinstance(attachments, list) else [],
+        str(message_id) if message_id else None,
+    )
+
+
+MAX_AUDIO_EXTENSIONS = {".aac", ".m4a", ".mp3", ".wav", ".ogg", ".opus", ".amr", ".3gp", ".flac"}
+
+
+def is_max_audio_attachment(attachment: dict[str, Any]) -> bool:
+    """Recognizes native MAX audio attachments and audio files sent via the paperclip."""
+    kind = str(attachment.get("type") or "").lower()
+    if kind in {"audio", "voice"}:
+        return True
+    if kind != "file":
+        return False
+    payload = attachment.get("payload") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    filename = str(payload.get("filename") or attachment.get("filename") or "").lower()
+    mime = str(
+        payload.get("mime_type")
+        or payload.get("content_type")
+        or attachment.get("mime_type")
+        or attachment.get("content_type")
+        or ""
+    ).lower()
+    extension = os.path.splitext(filename)[1]
+    return mime.startswith("audio/") or extension in MAX_AUDIO_EXTENSIONS
 
 
 def max_contact_phone(attachments: list[dict[str, Any]]) -> str | None:
@@ -960,19 +1214,40 @@ def max_contact_phone(attachments: list[dict[str, Any]]) -> str | None:
 
 
 async def process_max(update: dict[str, Any]):
-    uid, username, text, attachments = max_info(update)
+    uid, username, text, attachments, message_id = max_info(update)
     if not uid:
-        log.warning("MAX update без user_id: %s", str(update)[:400])
+        if update.get("update_type") == "message_created" and not update.get("message"):
+            log.error(
+                "MAX прислал пустой message_created без message/user_id/chat_id. "
+                "Такое событие не содержит аудио и не может быть восстановлено Bot API; "
+                "попросите клиента отправить аудио как файл. Поля события: %s",
+                sorted(update.keys()),
+            )
+        else:
+            log.warning("MAX update без user_id: %s", str(update)[:400])
         return
 
+    if not any(is_max_audio_attachment(item) for item in attachments) and message_id:
+        log.info("MAX message_created без аудиовложений в webhook; проверяю сообщение %s через API", message_id)
+        try:
+            details = await max_request("GET", f"/messages/{message_id}")
+            message_data = details.get("message") or details
+            details_body = message_data.get("body") or message_data
+            attachments = details_body.get("attachments") or message_data.get("attachments") or attachments
+        except Exception:
+            log.exception("Не удалось повторно получить вложения MAX")
     phone_from_contact = max_contact_phone(attachments)
     recognized_from_audio = False
     if not text:
         audio_attachment = next(
-            (item for item in (attachments or []) if item.get("type") == "audio"),
+            (item for item in (attachments or []) if is_max_audio_attachment(item)),
             None,
         )
         if audio_attachment:
+            duration = audio_attachment.get("duration")
+            if isinstance(duration, (int, float)) and duration > 30:
+                await max_send(uid, "Голосовое сообщение должно быть не длиннее 30 секунд. Отправьте его частями или напишите текстом.")
+                return
             # Если MAX уже приложил распознанный текст к аудио, используем его.
             payload = audio_attachment.get("payload") or {}
             platform_transcription = str(
@@ -981,10 +1256,14 @@ async def process_max(update: dict[str, Any]):
             if platform_transcription:
                 text = platform_transcription[:4000]
             else:
-                audio = await download_max_voice(attachments)
+                audio = await download_max_voice(attachments, message_id=message_id)
                 text = await recognize_speech(audio, "MAX") if audio else ""
             if not text:
-                await max_send(uid, "Не получилось распознать аудио. Отправьте короткое голосовое сообщение до 30 секунд или напишите текстом.")
+                await max_send(
+                    uid,
+                    "Не получилось получить или распознать аудио. Попробуйте отправить запись через скрепку как аудиофайл "
+                    "(до 30 секунд и 1 МБ) или напишите сообщение текстом."
+                )
                 return
             recognized_from_audio = True
 
@@ -994,11 +1273,13 @@ async def process_max(update: dict[str, Any]):
         pending_max.discard(uid)
         draft_max.pop(uid, None)
         draft_phone_max.pop(uid, None)
+        booking_step_max.pop(uid, None)
         await max_send(uid, "Заполнение отменено.")
     elif text in {"1", BOOK, MASTER, "Записаться"}:
         pending_max.add(uid)
         draft_max.pop(uid, None)
         draft_phone_max.pop(uid, None)
+        booking_step_max[uid] = "details"
         await max_send(uid, booking_prompt(), booking=True)
     elif text in {"2", CALL, "Позвонить"}:
         await max_send(uid, f"Позвонить мастеру: {PHONE}")
@@ -1009,40 +1290,43 @@ async def process_max(update: dict[str, Any]):
     elif text in {"5", ADDRESS_BTN, "Адрес"}:
         await max_send(uid, f"Адрес: {ADDRESS}\nТелефон: {PHONE}")
     elif uid in pending_max:
-        draft = draft_max.get(uid, "")
-        phone = phone_from(text) or phone_from_contact or draft_phone_max.get(uid)
-        complaint = complaint_from(text)
-
+        step = booking_step_max.get(uid, "details")
+        incoming = label_booking_reply(text, step)
         if phone_from_contact:
-            draft_phone_max[uid] = phone_from_contact
-        if not draft and complaint:
-            draft_max[uid] = text.strip()
-            draft = draft_max[uid]
-        elif not draft and phone and not complaint:
-            draft_phone_max[uid] = phone
-            await max_send(uid, "Номер сохранил. Теперь опишите, что случилось с автомобилем — своими словами.")
-            return
-        elif not draft:
-            await max_send(uid, "Опишите, что случилось с автомобилем. Можно своими словами, переписывать по шаблону не нужно.")
-            return
-        elif complaint and not phone:
-            draft_max[uid] = f"{draft}\n{text.strip()}"
-            await max_send(uid, "Описание дополнил. Для завершения заявки отправьте номер телефона или нажмите «Поделиться телефоном».", booking=True)
+            contact_line = f"Телефон: {phone_from_contact}"
+            incoming = "\n".join(part for part in (incoming, contact_line) if part)
+        draft = draft_max.get(uid, "")
+        details = "\n".join(part for part in (draft, incoming) if part).strip()
+        phone = phone_from(details) or phone_from_contact or draft_phone_max.get(uid)
+        if phone and not phone_from(details):
+            details = append_phone_to_draft(details, phone)
+        draft_max[uid] = details
+
+        missing = missing_booking_field(details)
+        if missing:
+            booking_step_max[uid] = missing
+            await max_send(
+                uid,
+                booking_question(missing),
+                booking=(missing == "phone"),
+            )
             return
 
-        if not phone:
-            await max_send(uid, "Описание сохранил. Для завершения заявки нужен номер телефона или кнопка «Поделиться телефоном».", booking=True)
-            return
-
-        final_details = draft
-        if not phone_from(final_details):
-            final_details = append_phone_to_draft(final_details, phone)
+        final_details = details
         pending_max.discard(uid)
         draft_max.pop(uid, None)
         draft_phone_max.pop(uid, None)
+        booking_step_max.pop(uid, None)
         saved = await save_lead("max", uid, username, final_details)
-        sent = await notify_owner(f"Канал: MAX\nКлиент: {username or uid}\n\n{final_details}\n\nCRM: {'сохранено' if saved else 'не сохранено'}")
-        await max_send(uid, "Заявка передана мастеру. Мы свяжемся с вами." if sent else f"Не удалось передать заявку автоматически. Позвоните: {PHONE}.")
+        sent = await notify_owner(
+            f"Канал: MAX\nКлиент: {username or uid}\n\n{final_details}\n\n"
+            f"CRM: {'сохранено' if saved else 'не сохранено'}"
+        )
+        await max_send(
+            uid,
+            "Заявка передана мастеру. Мы свяжемся с вами." if sent
+            else f"Не удалось передать заявку автоматически. Позвоните: {PHONE}.",
+        )
     else:
         answer = await ask_ai(text, f"max:{uid}")
         visible_answer = f"📝 Распознал: {text}\n\n{answer}" if recognized_from_audio else answer
