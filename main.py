@@ -2632,6 +2632,16 @@ def crm_csrf_valid(request: web.Request, data: Any) -> bool:
     return bool(supplied) and hmac.compare_digest(supplied, expected)
 
 
+def crm_delete_form(request: web.Request, action: str, confirmation: str, label: str = "Удалить") -> str:
+    """Render a CSRF-protected POST form with an explicit browser confirmation."""
+    safe_confirmation = html.escape(confirmation, quote=True)
+    return (
+        f'<form class="inline-form" method="post" action="{crm_e(action)}" '
+        f"onsubmit='return confirm(&quot;{safe_confirmation}&quot;)'>"
+        f'{crm_csrf_field(request)}<button type="submit" class="btn-danger">{crm_e(label)}</button></form>'
+    )
+
+
 def crm_form_error(title: str, message: str, back_url: str, status: int = 400) -> web.Response:
     content = (
         f'<h1>{crm_e(title)}</h1><div class="notice">{crm_e(message)}</div>'
@@ -2703,7 +2713,7 @@ a{{color:var(--accent2);text-decoration:none}}a:hover{{text-decoration:underline
 input,select,textarea{{font:inherit;padding:10px 11px;border:1px solid #cfd8df;border-radius:8px;background:#fff;color:var(--ink);max-width:100%}}
 input:focus,select:focus,textarea:focus{{outline:2px solid #b9d5e5;border-color:#6c9db8}}
 button,.btn{{display:inline-block;border:0;border-radius:8px;background:var(--accent);color:#fff;padding:10px 15px;font:inherit;cursor:pointer}}
-button:hover,.btn:hover{{background:var(--accent2);text-decoration:none}}.btn-light{{background:#eaf0f4;color:var(--ink)}}.btn-light:hover{{background:#dce6ed}}
+button:hover,.btn:hover{{background:var(--accent2);text-decoration:none}}.btn-light{{background:#eaf0f4;color:var(--ink)}}.btn-light:hover{{background:#dce6ed}}.btn-danger{{background:#a52b2b;color:#fff}}.btn-danger:hover{{background:#842020}}.inline-form{{display:inline-block;margin:0 0 0 5px}}
 .search{{display:flex;gap:8px;flex:1;min-width:250px}}.search input{{flex:1;min-width:150px}}
 table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{padding:11px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}}th{{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:#f8fafb}}
 .table-wrap{{overflow-x:auto}}.pill{{display:inline-block;border-radius:20px;padding:3px 9px;font-size:12px;background:#edf1f4}}.pill.green{{background:var(--green)}}.pill.amber{{background:var(--amber)}}.pill.red{{background:var(--red)}}
@@ -2818,11 +2828,13 @@ async def crm_clients(request: web.Request) -> web.Response:
         f'<tr><td><a href="/crm/client/{r["id"]}">#{r["id"]} · {crm_e(r["name"])}</a></td>'
         f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["make_model"])}</td>'
         f'<td>{crm_km(r["mileage_km"])}</td>'
-        f'<td>{crm_e(r["status"])}</td><td>{crm_date(r["next_service_date"])}</td><td>{crm_datetime(r["updated_at"])}</td></tr>' for r in rows)
+        f'<td>{crm_e(r["status"])}</td><td>{crm_date(r["next_service_date"])}</td><td>{crm_datetime(r["updated_at"])}</td>'
+        f'<td>{crm_delete_form(request, f"/crm/client/{r["id"]}/delete", "Удалить карточку клиента вместе с автомобилями, заявками и историей работ? Это действие нельзя отменить.")}</td></tr>' for r in rows)
     if not rows:
-        rows_html = '<tr><td colspan="7" class="empty">Клиенты не найдены.</td></tr>'
-    content = f'''<h1>Клиенты</h1><div class="toolbar"><form class="search" method="get" action="/crm/clients"><input name="q" value="{crm_e(q if q else "")}" placeholder="Имя, телефон или автомобиль"><button>Поиск</button></form><span class="muted">Показано: {len(rows)} (максимум 200)</span></div>
-    <div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Статус авто</th><th>Следующее ТО</th><th>Обновлён</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
+        rows_html = '<tr><td colspan="8" class="empty">Клиенты не найдены.</td></tr>'
+    deleted_notice = '<div class="notice">Карточка клиента и связанные записи удалены.</div>' if request.query.get("deleted") == "1" else ""
+    content = f'''{deleted_notice}<h1>Клиенты</h1><div class="toolbar"><form class="search" method="get" action="/crm/clients"><input name="q" value="{crm_e(q if q else "")}" placeholder="Имя, телефон или автомобиль"><button>Поиск</button></form><span class="muted">Показано: {len(rows)} (максимум 200)</span></div>
+    <div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Статус авто</th><th>Следующее ТО</th><th>Обновлён</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
     return crm_html_response(crm_layout("Клиенты", content, "clients"))
 
 
@@ -2845,31 +2857,40 @@ async def crm_client_card(request: web.Request) -> web.Response:
     vehicle_html = "".join(
         f'<tr><td>{crm_e(v["make_model"])}</td><td>{crm_e(v["vin"])}</td><td>{crm_km(v["mileage_km"])}</td>'
         f'<td>{crm_e(v["status"])}</td><td>{crm_date(v["next_service_date"])}</td>'
-        f'<td><a class="btn btn-light" href="/crm/client/{customer_id}/vehicle/{v["id"]}/edit">Изменить</a></td></tr>' for v in vehicles)
+        f'<td><a class="btn btn-light" href="/crm/client/{customer_id}/vehicle/{v["id"]}/edit">Изменить</a>'
+        f'{crm_delete_form(request, f"/crm/client/{customer_id}/vehicle/{v["id"]}/delete", "Удалить этот автомобиль? История выполненных работ сохранится, но автомобиль будет отвязан.")}</td></tr>' for v in vehicles)
     if not vehicle_html:
         vehicle_html = '<tr><td colspan="6" class="empty">Автомобили пока не сохранены.</td></tr>'
     work_html = "".join(
         f'<tr><td>{crm_datetime(w["created_at"])}</td><td>{crm_e(w["make_model"])}</td><td>{crm_e(w["work_description"])}</td>'
         f'<td>{crm_money(w["amount"])}</td><td>{crm_e(w["status"])}</td><td>{crm_date(w["next_service_date"])}</td>'
-        f'<td><a class="btn btn-light" href="/crm/work/{w["id"]}/edit">Изменить</a></td></tr>' for w in work_rows)
+        f'<td><a class="btn btn-light" href="/crm/work/{w["id"]}/edit">Изменить</a>'
+        f'{crm_delete_form(request, f"/crm/work/{w["id"]}/delete", "Удалить эту запись о выполненной работе без возможности восстановления?")}</td></tr>' for w in work_rows)
     if not work_html:
         work_html = '<tr><td colspan="7" class="empty">Выполненные работы пока не внесены.</td></tr>'
     lead_html = "".join(
         f'<tr><td>#{l["id"]}</td><td>{crm_datetime(l["created_at"])}</td><td>{crm_e(l["platform"])}</td>'
         f'<td>{crm_e(l["service_name"] or l["complaint"] or l["details"][:280])}</td><td>{crm_e(l["status"])}</td>'
         f'<td>{crm_e(l["appointment_date"] or l["requested_appointment"])}</td>'
-        f'<td><a class="btn btn-light" href="/crm/lead/{l["id"]}/edit">Изменить</a></td></tr>' for l in leads_rows)
+        f'<td><a class="btn btn-light" href="/crm/lead/{l["id"]}/edit">Изменить</a>'
+        f'{crm_delete_form(request, f"/crm/lead/{l["id"]}/delete", "Удалить эту заявку без возможности восстановления?")}</td></tr>' for l in leads_rows)
     if not lead_html:
         lead_html = '<tr><td colspan="7" class="empty">Обращений пока нет.</td></tr>'
     channels_text = " · ".join(f'{crm_e(ch["platform"])}: {crm_e("@" + ch["username"] if ch["username"] else ch["platform_user_id"])}' for ch in channels) or "не указаны"
     vehicle_options = '<option value="">Автомобиль не выбран</option>' + "".join(f'<option value="{v["id"]}">{crm_e(v["make_model"] or "Автомобиль без названия")} (ID {v["id"]})</option>' for v in vehicles)
-    notice = '<div class="notice">Изменения сохранены.</div>' if request.query.get("saved") == "1" else ""
+    if request.query.get("deleted") == "1":
+        notice = '<div class="notice">Запись удалена.</div>'
+    elif request.query.get("saved") == "1":
+        notice = '<div class="notice">Изменения сохранены.</div>'
+    else:
+        notice = ""
     customer_edit = f'''<section class="card section"><h2>Редактировать данные клиента</h2>
     <form method="post" action="/crm/client/{customer_id}/update">{crm_csrf_field(request)}
     <div class="form-grid"><label>Имя владельца<input name="name" maxlength="120" value="{crm_input_value(customer["name"])}" required></label>
     <label>Телефон<input name="phone" maxlength="32" value="{crm_input_value(customer["phone"])}" required></label></div>
     <div class="form-actions"><button type="submit">Сохранить данные клиента</button></div></form></section>'''
-    content = f'''{notice}<div class="toolbar"><div><h1>{crm_e(customer["name"] or "Клиент")} <span class="muted">#{customer_id}</span></h1><div class="muted">Создан: {crm_datetime(customer["created_at"])} · Обновлён: {crm_datetime(customer["updated_at"])}</div></div><a class="btn btn-light" href="/crm/clients">← К списку клиентов</a></div>
+    customer_delete = crm_delete_form(request, f"/crm/client/{customer_id}/delete", "ВНИМАНИЕ! Удалить клиента вместе со всеми его автомобилями, заявками, выполненными работами и каналами связи? Это действие нельзя отменить.", "Удалить клиента и все его данные")
+    content = f'''{notice}<div class="toolbar"><div><h1>{crm_e(customer["name"] or "Клиент")} <span class="muted">#{customer_id}</span></h1><div class="muted">Создан: {crm_datetime(customer["created_at"])} · Обновлён: {crm_datetime(customer["updated_at"])}</div></div><div class="form-actions"><a class="btn btn-light" href="/crm/clients">← К списку клиентов</a>{customer_delete}</div></div>
     <section class="grid"><div class="card"><div class="muted">Телефон</div><div style="font-size:21px;font-weight:700">{crm_e(customer["phone"])}</div></div><div class="card"><div class="muted">Каналы связи</div><div>{channels_text}</div></div><div class="card"><div class="muted">Автомобилей</div><div class="stat">{len(vehicles)}</div></div><div class="card"><div class="muted">Обращений</div><div class="stat">{len(leads_rows)}</div></div></section>
     {customer_edit}
     <section class="card section"><h2>Автомобили</h2><div class="table-wrap"><table><thead><tr><th>Марка и модель</th><th>VIN</th><th>Пробег</th><th>Статус</th><th>Следующее ТО</th><th>Действие</th></tr></thead><tbody>{vehicle_html}</tbody></table></div></section>
@@ -2922,7 +2943,8 @@ async def crm_vehicle_edit(request: web.Request) -> web.Response:
     <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" value="{crm_input_value(vehicle["mileage_km"])}"></label>
     <label>Статус автомобиля<input name="status" maxlength="80" value="{crm_input_value(vehicle["status"])}" placeholder="Например, готов к выдаче"></label>
     <label>Следующее ТО<input name="next_service_date" type="date" value="{crm_date_input(vehicle["next_service_date"])}"></label></div>
-    <div class="form-actions"><button type="submit">Сохранить изменения</button><a class="btn btn-light" href="/crm/client/{customer_id}">Отмена</a></div></form></section>'''
+    <div class="form-actions"><button type="submit">Сохранить изменения</button><a class="btn btn-light" href="/crm/client/{customer_id}">Отмена</a></div></form>
+    {crm_delete_form(request, f"/crm/client/{customer_id}/vehicle/{vehicle_id}/delete", "Удалить этот автомобиль? История выполненных работ сохранится, но автомобиль будет отвязан.")}</section>'''
     return crm_html_response(crm_layout(f"Автомобиль {vehicle_id}", content, "clients"))
 
 
@@ -2981,7 +3003,8 @@ async def crm_lead_edit(request: web.Request) -> web.Response:
     <label>Пожелание по времени<input name="requested_appointment" maxlength="160" value="{crm_input_value(lead["requested_appointment"])}"></label></div>
     <label>Жалоба клиента<textarea name="complaint" rows="4" maxlength="8000">{crm_input_value(lead["complaint"])}</textarea></label>
     <label>Полный текст обращения<textarea name="details" rows="7" maxlength="8000" required>{crm_input_value(lead["details"])}</textarea></label>
-    <div class="form-actions"><button type="submit">Сохранить заявку</button><a class="btn btn-light" href="/crm/client/{lead["customer_id"]}">Отмена</a></div></form></section>'''
+    <div class="form-actions"><button type="submit">Сохранить заявку</button><a class="btn btn-light" href="/crm/client/{lead["customer_id"]}">Отмена</a></div></form>
+    {crm_delete_form(request, f"/crm/lead/{lead_id}/delete", "Удалить эту заявку без возможности восстановления?")}</section>'''
     return crm_html_response(crm_layout(f"Заявка {lead_id}", content, "leads"))
 
 
@@ -3034,7 +3057,8 @@ async def crm_work_edit(request: web.Request) -> web.Response:
     <label>Статус<input name="status" maxlength="80" value="{crm_input_value(work["status"])}" required></label>
     <label>Следующее ТО<input name="next_service_date" type="date" value="{crm_date_input(work["next_service_date"])}"></label></div>
     <label>Выполненная работа<textarea name="work_description" rows="5" maxlength="1000" required>{crm_input_value(work["work_description"])}</textarea></label>
-    <div class="form-actions"><button type="submit">Сохранить изменения</button><a class="btn btn-light" href="/crm/client/{work["customer_id"]}">Отмена</a></div></form></section>'''
+    <div class="form-actions"><button type="submit">Сохранить изменения</button><a class="btn btn-light" href="/crm/client/{work["customer_id"]}">Отмена</a></div></form>
+    {crm_delete_form(request, f"/crm/work/{work_id}/delete", "Удалить эту запись о выполненной работе без возможности восстановления?")}</section>'''
     return crm_html_response(crm_layout(f"Работа {work_id}", content, "clients"))
 
 
@@ -3137,11 +3161,85 @@ async def crm_leads(request: web.Request) -> web.Response:
         f'<td>{crm_e(r["platform"])}</td><td>{crm_e(r["service_name"] or r["complaint"] or r["details"][:300])}</td>'
         f'<td><span class="pill {"green" if r["status"] == "confirmed" else "amber" if r["status"] in ("new", "incomplete") else ""}">{crm_e(r["status"])}</span></td>'
         f'<td>{crm_e(r["appointment_date"] or r["requested_appointment"])}</td>'
-        f'<td><a class="btn btn-light" href="/crm/lead/{r["id"]}/edit">Изменить</a></td></tr>' for r in rows)
+        f'<td><a class="btn btn-light" href="/crm/lead/{r["id"]}/edit">Изменить</a>'
+        f'{crm_delete_form(request, f"/crm/lead/{r["id"]}/delete", "Удалить эту заявку без возможности восстановления?")}</td></tr>' for r in rows)
     if not rows_html:
         rows_html = '<tr><td colspan="8" class="empty">Заявок пока нет.</td></tr>'
     content = f'''<h1>Заявки</h1><p class="muted">Последние 300 обращений из Telegram, MAX и подключённых каналов.</p><div class="card table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Клиент</th><th>Канал</th><th>Обращение</th><th>Статус</th><th>Время</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
     return crm_html_response(crm_layout("Заявки", content, "leads"))
+
+
+async def crm_delete_customer(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    customer_id = int(request.match_info["customer_id"])
+    data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
+    async with pool.acquire() as c:
+        async with c.transaction():
+            deleted_id = await c.fetchval("DELETE FROM customers WHERE id=$1 RETURNING id", customer_id)
+            if not deleted_id:
+                raise web.HTTPNotFound()
+    # The database cascades this deletion to the customer's vehicles, leads,
+    # work orders and channel records by the declared foreign-key rules.
+    raise web.HTTPSeeOther("/crm/clients?deleted=1")
+
+
+async def crm_delete_vehicle(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    customer_id = int(request.match_info["customer_id"])
+    vehicle_id = int(request.match_info["vehicle_id"])
+    data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
+    async with pool.acquire() as c:
+        async with c.transaction():
+            deleted_id = await c.fetchval(
+                "DELETE FROM vehicles WHERE id=$1 AND customer_id=$2 RETURNING id", vehicle_id, customer_id
+            )
+            if not deleted_id:
+                raise web.HTTPNotFound()
+            # work_orders.vehicle_id is ON DELETE SET NULL, so service history remains.
+            await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
+    raise web.HTTPSeeOther(f"/crm/client/{customer_id}?deleted=1")
+
+
+async def crm_delete_lead(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    lead_id = int(request.match_info["lead_id"])
+    data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
+    async with pool.acquire() as c:
+        async with c.transaction():
+            customer_id = await c.fetchval("DELETE FROM leads WHERE id=$1 RETURNING customer_id", lead_id)
+            if customer_id is None:
+                raise web.HTTPNotFound()
+            await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
+    raise web.HTTPSeeOther(f"/crm/client/{customer_id}?deleted=1")
+
+
+async def crm_delete_work(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    work_id = int(request.match_info["work_id"])
+    data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
+    async with pool.acquire() as c:
+        async with c.transaction():
+            customer_id = await c.fetchval("DELETE FROM work_orders WHERE id=$1 RETURNING customer_id", work_id)
+            if customer_id is None:
+                raise web.HTTPNotFound()
+            await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
+    raise web.HTTPSeeOther(f"/crm/client/{customer_id}?deleted=1")
 
 
 async def crm_maintenance(request: web.Request) -> web.Response:
@@ -3156,7 +3254,8 @@ async def crm_maintenance(request: web.Request) -> web.Response:
         f'<tr><td><a href="/crm/client/{r["customer_id"]}">{crm_e(r["name"])}</a></td><td>{crm_e(r["phone"])}</td>'
         f'<td>{crm_e(r["make_model"])}</td><td>{crm_e(str(r["mileage_km"]) + " км" if r["mileage_km"] is not None else "—")}</td>'
         f'<td>{crm_date(r["next_service_date"])}</td><td>{crm_e(r["status"])}</td>'
-        f'<td><a class="btn btn-light" href="/crm/client/{r["customer_id"]}/vehicle/{r["id"]}/edit">Изменить</a></td></tr>' for r in rows)
+        f'<td><a class="btn btn-light" href="/crm/client/{r["customer_id"]}/vehicle/{r["id"]}/edit">Изменить</a>'
+        f'{crm_delete_form(request, f"/crm/client/{r["customer_id"]}/vehicle/{r["id"]}/delete", "Удалить этот автомобиль? История выполненных работ сохранится, но автомобиль будет отвязан.")}</td></tr>' for r in rows)
     if not rows_html:
         rows_html = '<tr><td colspan="7" class="empty">Даты следующего ТО пока не указаны.</td></tr>'
     content = f'''<h1>Следующее ТО</h1><p class="muted">Список автомобилей с сохранённой датой следующего обслуживания. Ближайшие даты расположены первыми.</p><div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Дата ТО</th><th>Статус</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
@@ -3227,13 +3326,17 @@ def create_app():
     app.router.add_get("/crm/clients", crm_clients)
     app.router.add_get("/crm/client/{customer_id:[0-9]+}", crm_client_card)
     app.router.add_post("/crm/client/{customer_id:[0-9]+}/update", crm_update_customer)
+    app.router.add_post("/crm/client/{customer_id:[0-9]+}/delete", crm_delete_customer)
     app.router.add_get("/crm/client/{customer_id:[0-9]+}/vehicle/{vehicle_id:[0-9]+}/edit", crm_vehicle_edit)
     app.router.add_post("/crm/client/{customer_id:[0-9]+}/vehicle/{vehicle_id:[0-9]+}/update", crm_update_vehicle)
+    app.router.add_post("/crm/client/{customer_id:[0-9]+}/vehicle/{vehicle_id:[0-9]+}/delete", crm_delete_vehicle)
     app.router.add_post("/crm/client/{customer_id:[0-9]+}/work", crm_add_work)
     app.router.add_get("/crm/lead/{lead_id:[0-9]+}/edit", crm_lead_edit)
     app.router.add_post("/crm/lead/{lead_id:[0-9]+}/update", crm_update_lead)
+    app.router.add_post("/crm/lead/{lead_id:[0-9]+}/delete", crm_delete_lead)
     app.router.add_get("/crm/work/{work_id:[0-9]+}/edit", crm_work_edit)
     app.router.add_post("/crm/work/{work_id:[0-9]+}/update", crm_update_work)
+    app.router.add_post("/crm/work/{work_id:[0-9]+}/delete", crm_delete_work)
     app.router.add_get("/crm/leads", crm_leads)
     app.router.add_get("/crm/maintenance", crm_maintenance)
     app.router.add_get("/health", health)
