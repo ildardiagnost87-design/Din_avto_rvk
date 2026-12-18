@@ -124,16 +124,23 @@ pending_owner_confirmation: dict[int, int] = {}
 history: dict[str, list[dict[str, str]]] = {}
 
 
-def keyboard():
+PHONE_SHARE = "📱 Поделиться телефоном"
+
+
+def keyboard(booking: bool = False):
+    rows = [
+        [KeyboardButton(text=BOOK), KeyboardButton(text=CALL)],
+        [KeyboardButton(text=PRICE), KeyboardButton(text=SERVICES)],
+        [KeyboardButton(text=MASTER), KeyboardButton(text=ADDRESS_BTN)],
+    ]
+    if booking:
+        # Telegram передаёт номер только после явного нажатия клиентом этой кнопки.
+        rows.append([KeyboardButton(text=PHONE_SHARE, request_contact=True)])
+    rows.append([KeyboardButton(text=CANCEL)])
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=BOOK), KeyboardButton(text=CALL)],
-            [KeyboardButton(text=PRICE), KeyboardButton(text=SERVICES)],
-            [KeyboardButton(text=MASTER), KeyboardButton(text=ADDRESS_BTN)],
-            [KeyboardButton(text=CANCEL)],
-        ],
+        keyboard=rows,
         resize_keyboard=True,
-        input_field_placeholder="Выберите, чем мы можем помочь",
+        input_field_placeholder="Выберите действие или поделитесь телефоном",
     )
 
 
@@ -143,14 +150,13 @@ def booking_prompt():
         "1. Что случилось с автомобилем — опишите своими словами.\n"
         "2. Имя владельца автомобиля.\n"
         "3. Марка и модель автомобиля.\n"
-        "4. Номер телефона для связи.\n\n"
-        "Можно отправить всё одним сообщением или отвечать по очереди. "
-        "Я сохраню уже полученные сведения и буду спрашивать только то, чего не хватает.\n\n"
+        "4. Номер телефона вручную писать не нужно — нажмите кнопку «📱 Поделиться телефоном» под сообщением.\n\n"
+        "Можно отправить описание, имя и автомобиль одним сообщением или отвечать по очереди. "
+        "Номер я получу только после вашего нажатия на кнопку и согласия поделиться контактом.\n\n"
         "Пример одним сообщением:\n"
         "Имя владельца: Иван\n"
         "Автомобиль: Lada Vesta\n"
-        "Жалоба: стучит спереди на неровностях\n"
-        "Телефон: +7XXXXXXXXXX\n\n"
+        "Жалоба: стучит спереди на неровностях\n\n"
         "Жалобу не нужно переписывать по шаблону — опишите неисправность как удобно. "
         "Пробег и VIN можно добавить по желанию.\n\n"
         "Отправляя заявку, вы подтверждаете использование указанных данных для связи по заявке "
@@ -566,7 +572,7 @@ def missing_booking_fields(details: str) -> list[str]:
         "complaint": "описание работы/неисправности",
         "name": "имя владельца",
         "vehicle": "марку и модель автомобиля",
-        "phone": "номер телефона",
+        "phone": "номер телефона (нажмите кнопку «Поделиться телефоном» ниже)",
     }
     missing = []
     if not complaint_from(details): missing.append(labels["complaint"])
@@ -581,7 +587,7 @@ def booking_question(field: str) -> str:
         "complaint": "Опишите, пожалуйста, что случилось с автомобилем. Можно своими словами, переписывать по шаблону не нужно.",
         "name": "Как зовут владельца автомобиля? Напишите имя и, при желании, фамилию.",
         "vehicle": "Укажите марку и модель автомобиля, например: Lada Vesta или Toyota Camry.",
-        "phone": "Для завершения заявки нужен номер телефона владельца в формате +7XXXXXXXXXX.",
+        "phone": "Нажмите кнопку «📱 Поделиться телефоном» ниже. Вводить номер вручную не нужно.",
     }
     return prompts[field]
 
@@ -1662,9 +1668,9 @@ async def make_voice(text: str, audio_format: str = "oggopus") -> bytes | None:
     return None
 
 
-async def answer_tg(message: Message, text: str, *, with_menu: bool = True):
+async def answer_tg(message: Message, text: str, *, with_menu: bool = True, booking: bool = False):
     """Отправляет клиенту текстовый и голосовой ответ Telegram."""
-    await message.answer(text, reply_markup=keyboard() if with_menu else None)
+    await message.answer(text, reply_markup=keyboard(booking=booking) if with_menu else None)
     audio = await make_voice(text)
     if audio:
         try:
@@ -1950,8 +1956,18 @@ async def handle_tg(message: Message):
     if not message.from_user:
         return
     text = (message.text or message.caption or "").strip()
-    if not text and message.contact and message.contact.phone_number:
-        text = f"Телефон: {message.contact.phone_number}"
+    shared_phone = None
+    if message.contact and message.contact.phone_number:
+        contact_user_id = getattr(message.contact, "user_id", None)
+        if contact_user_id is None or contact_user_id == message.from_user.id:
+            shared_phone = phone_from(message.contact.phone_number)
+            if shared_phone:
+                text = "\n".join(part for part in (text, f"Телефон: {shared_phone}") if part)
+        else:
+            log.warning(
+                "Telegram contact ignored because it belongs to another user: sender_id=%s contact_user_id=%s",
+                message.from_user.id, contact_user_id,
+            )
     recognized_from_audio = False
     tg_audio = message.voice or message.audio
     if not text and tg_audio:
@@ -2048,7 +2064,7 @@ async def handle_tg(message: Message):
                     f"Исходное сообщение: {draft}\n\nCRM: черновик сохранён, подтверждать запись пока нельзя"
                 )
                 needed = ", ".join(missing_booking_fields(draft))
-                await answer_tg(message, f"📝 Черновая заявка №{lead_id} уже сохранена в CRM. Для завершения нужны: {needed}. Можно прислать всё одним сообщением или голосом.")
+                await answer_tg(message, f"📝 Черновая заявка №{lead_id} уже сохранена в CRM. Для завершения нужны: {needed}. Номер телефона можно передать кнопкой ниже.", booking=True)
             else:
                 pending_tg.discard(uid)
                 draft_tg.pop(uid, None)
@@ -2060,7 +2076,7 @@ async def handle_tg(message: Message):
                 )
                 await answer_tg(message, "Заявка сохранена в CRM и передана мастеру. Это ещё не подтверждение записи: мастер свяжется с вами по телефону." if sent else f"Заявка сохранена в CRM, но уведомление мастеру не доставлено. Позвоните мастеру: {PHONE}.")
         else:
-            await answer_tg(message, booking_prompt())
+            await answer_tg(message, booking_prompt(), booking=True)
     elif text == CALL:
         await answer_tg(message, f"Позвонить мастеру: {PHONE}")
     elif text == PRICE:
@@ -2094,7 +2110,7 @@ async def handle_tg(message: Message):
                 await answer_tg(message, "Я получил данные, но не смог сохранить черновик в CRM. Проверьте PostgreSQL и отправьте сообщение ещё раз.")
                 return
             needed = missing_booking_fields(details)
-            await answer_tg(message, f"📝 Заявка №{lead_id} обновлена в CRM, статус: не завершена. Осталось указать: " + ", ".join(needed) + ". Можно отправить всё одним сообщением или голосом.")
+            await answer_tg(message, f"📝 Заявка №{lead_id} обновлена в CRM, статус: не завершена. Осталось указать: " + ", ".join(needed) + ". Номер телефона можно передать кнопкой ниже.", booking=True)
             return
 
         final_details = details
