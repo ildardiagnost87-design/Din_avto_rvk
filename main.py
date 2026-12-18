@@ -2880,151 +2880,175 @@ def crm_vehicle_status_select(name: str = "status", selected: str | None = None)
     return f'<select name="{crm_e(name)}" required>{options}</select>'
 
 
-CRM_VEHICLE_MODELS = {
-    "Lada": ["Granta", "Vesta", "Largus", "Niva Legend", "Niva Travel", "Priora", "Kalina", "XRAY", "2107", "2110", "2112", "2114", "2115"],
-    "ВАЗ": ["Granta", "Vesta", "Largus", "Niva", "Priora", "Kalina", "2110", "2112", "2114", "2107"],
-    "Лада": ["Granta", "Vesta", "Largus", "Niva", "Priora", "Kalina", "XRAY"],
-    "Toyota": ["Camry", "Corolla", "RAV4", "Land Cruiser", "Land Cruiser Prado", "Avensis", "Auris", "Hilux", "Highlander", "Yaris"],
-    "Kia": ["Rio", "Ceed", "Cerato", "Optima", "K5", "Sportage", "Sorento", "Soul", "Seltos", "Mohave"],
-    "Hyundai": ["Solaris", "Elantra", "i30", "Sonata", "Tucson", "Santa Fe", "Creta", "ix35", "Accent", "Palisade"],
-    "Renault": ["Logan", "Sandero", "Duster", "Kaptur", "Megane", "Fluence", "Koleos", "Symbol"],
-    "Volkswagen": ["Polo", "Golf", "Passat", "Jetta", "Tiguan", "Touareg", "Transporter", "Caddy"],
-    "Nissan": ["Almera", "Qashqai", "X-Trail", "Juke", "Teana", "Terrano", "Pathfinder", "Note"],
-    "Chevrolet": ["Niva", "Cruze", "Lacetti", "Aveo", "Cobalt", "Captiva", "Orlando", "Tahoe"],
-    "Ford": ["Focus", "Mondeo", "Fusion", "Kuga", "Explorer", "Fiesta", "Transit", "Ecosport"],
-    "Mazda": ["3", "6", "CX-5", "CX-7", "CX-9", "Demio", "MPV"],
-    "Mitsubishi": ["Lancer", "Outlander", "Pajero", "ASX", "Galant", "L200", "Eclipse Cross"],
-    "Honda": ["Civic", "Accord", "CR-V", "Fit", "Pilot", "Jazz", "HR-V"],
+# Марки и модели для выпадающих списков CRM. Существующие записи из базы
+# дополняют этот каталог, поэтому ранее введённые автомобили не теряются.
+CRM_VEHICLE_MODELS: dict[str, list[str]] = {
+    "Lada": ["Granta", "Vesta", "Priora", "Kalina", "Largus", "Niva", "XRAY", "2107", "2110", "2114"],
+    "Toyota": ["Camry", "Corolla", "RAV4", "Land Cruiser Prado", "Land Cruiser 200", "Land Cruiser 300", "Avensis", "Auris", "Highlander", "Prius", "Hilux"],
+    "Kia": ["Rio", "Sportage", "Ceed", "K5", "Cerato", "Sorento", "Optima", "Soul", "Seltos"],
+    "Hyundai": ["Solaris", "Creta", "Tucson", "Santa Fe", "Elantra", "Sonata", "ix35", "i30", "Palisade"],
+    "Renault": ["Logan", "Sandero", "Duster", "Kaptur", "Arkana", "Megane", "Koleos"],
+    "Volkswagen": ["Polo", "Passat", "Tiguan", "Touareg", "Jetta", "Golf", "Transporter"],
+    "Nissan": ["Almera", "Qashqai", "X-Trail", "Teana", "Juke", "Pathfinder", "Terrano"],
+    "Chevrolet": ["Cruze", "Aveo", "Lacetti", "Niva", "Captiva", "Tahoe", "Cobalt"],
+    "Ford": ["Focus", "Mondeo", "Fiesta", "Kuga", "Explorer", "Transit"],
+    "Mazda": ["Mazda 3", "Mazda 6", "CX-5", "CX-7", "CX-9"],
+    "Mitsubishi": ["Lancer", "Outlander", "Pajero", "ASX", "Eclipse Cross"],
+    "Honda": ["Civic", "Accord", "CR-V", "Fit", "Pilot"],
     "BMW": ["1 Series", "3 Series", "5 Series", "7 Series", "X1", "X3", "X5", "X6"],
     "Mercedes-Benz": ["A-Class", "C-Class", "E-Class", "S-Class", "GLA", "GLC", "GLE", "GLS", "Sprinter"],
-    "Audi": ["A3", "A4", "A6", "A8", "Q3", "Q5", "Q7", "Q8"],
-    "Skoda": ["Octavia", "Rapid", "Superb", "Fabia", "Kodiaq", "Karoq", "Yeti"],
-    "Chery": ["Tiggo 4", "Tiggo 7", "Tiggo 8", "Arrizo 8", "Tiggo 2", "Tiggo 5"],
-    "Haval": ["Jolion", "F7", "F7x", "H6", "H9", "Dargo", "M6"],
-    "Geely": ["Coolray", "Atlas", "Atlas Pro", "Monjaro", "Emgrand", "Okavango"],
-    "ГАЗ": ["ГАЗель", "Соболь", "Волга", "Next", "Бизнес"],
-    "УАЗ": ["Патриот", "Пикап", "Хантер", "Буханка", "Профи"],
-    "Opel": ["Astra", "Corsa", "Insignia", "Zafira", "Vectra", "Mokka"],
-    "Peugeot": ["206", "207", "208", "301", "308", "408", "4008", "Partner"],
-    "Citroen": ["C4", "C5", "Berlingo", "C3", "DS4"],
-    "Subaru": ["Forester", "Outback", "Impreza", "Legacy", "XV"],
-    "Lexus": ["RX", "NX", "ES", "GX", "LX", "IS"],
-    "Volvo": ["S60", "S80", "XC60", "XC90", "V40", "V70"],
-    "Suzuki": ["SX4", "Vitara", "Grand Vitara", "Jimny", "Swift"],
-    "Daewoo": ["Matiz", "Nexia", "Gentra", "Lanos", "Espero"],
-    "Ravon": ["R2", "R3", "R4", "Nexia R3"],
-    "Omoda": ["C5", "S5", "C7"],
-    "Exeed": ["LX", "TXL", "VX", "RX"],
-    "Jaecoo": ["J7", "J8"],
-    "Jetour": ["Dashing", "X70", "X90", "T2"],
-    "Tank": ["300", "500", "700"],
-    "Great Wall": ["Hover H3", "Hover H5", "Poer", "Wingle"],
-    "BYD": ["F3", "Song", "Qin", "Han", "Tang", "Yuan"],
-    "Dongfeng": ["AX7", "DFM 580", "Rich"],
+    "Audi": ["A3", "A4", "A6", "A8", "Q3", "Q5", "Q7"],
+    "Skoda": ["Octavia", "Rapid", "Superb", "Kodiaq", "Karoq", "Fabia"],
+    "Chery": ["Tiggo 4", "Tiggo 7", "Tiggo 8", "Arrizo 8"],
+    "Haval": ["Jolion", "F7", "Dargo", "H6"],
+    "Geely": ["Coolray", "Atlas", "Monjaro", "Emgrand"],
+    "ГАЗ": ["3110", "Газель", "Соболь", "Волга"],
+    "УАЗ": ["Патриот", "Хантер", "Буханка", "469"],
 }
-CRM_VEHICLE_MAKES = tuple(CRM_VEHICLE_MODELS.keys())
+
+CRM_VEHICLE_MAKE_ALIASES = {
+    "ваз": "Lada", "лада": "Lada", "lada": "Lada",
+    "тойота": "Toyota", "toyota": "Toyota",
+    "киа": "Kia", "kia": "Kia",
+    "хендай": "Hyundai", "хундай": "Hyundai", "hyundai": "Hyundai",
+    "рено": "Renault", "renault": "Renault",
+    "фольксваген": "Volkswagen", "volkswagen": "Volkswagen", "vw": "Volkswagen",
+    "ниссан": "Nissan", "nissan": "Nissan",
+    "шевроле": "Chevrolet", "chevrolet": "Chevrolet",
+    "форд": "Ford", "ford": "Ford",
+    "мазда": "Mazda", "mazda": "Mazda",
+    "митсубиси": "Mitsubishi", "mitsubishi": "Mitsubishi",
+    "хонда": "Honda", "honda": "Honda",
+    "бмв": "BMW", "bmw": "BMW",
+    "мерседес": "Mercedes-Benz", "мерседес-бенц": "Mercedes-Benz", "mercedes": "Mercedes-Benz", "mercedes-benz": "Mercedes-Benz",
+    "ауди": "Audi", "audi": "Audi",
+    "шкода": "Skoda", "skoda": "Skoda",
+    "черри": "Chery", "чери": "Chery", "chery": "Chery",
+    "хавал": "Haval", "haval": "Haval",
+    "джили": "Geely", "geely": "Geely",
+    "газ": "ГАЗ", "уaz": "УАЗ", "уаз": "УАЗ",
+}
 
 
-def crm_split_vehicle_make_model(value: Any) -> tuple[str, str]:
-    """Split a legacy combined make/model label for the edit form."""
-    text = str(value or "").strip()
-    if not text:
+def crm_split_make_model(value: Any) -> tuple[str, str]:
+    """Split a legacy combined make_model string into make and model."""
+    raw = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not raw:
         return "", ""
-    for make in sorted(CRM_VEHICLE_MAKES, key=len, reverse=True):
-        if text.casefold().startswith(make.casefold() + " "):
-            return make, text[len(make):].strip()
-        if text.casefold() == make.casefold():
-            return make, ""
-    parts = text.split(maxsplit=1)
-    if len(parts) == 1:
-        return text, ""
-    return parts[0], parts[1]
+    for alias in sorted(CRM_VEHICLE_MAKE_ALIASES, key=len, reverse=True):
+        if raw.casefold() == alias.casefold():
+            return CRM_VEHICLE_MAKE_ALIASES[alias], ""
+        if raw.casefold().startswith(alias.casefold() + " "):
+            return CRM_VEHICLE_MAKE_ALIASES[alias], raw[len(alias):].strip()
+    parts = raw.split(" ", 1)
+    return (parts[0], parts[1] if len(parts) > 1 else "")
 
 
-def crm_vehicle_picker(prefix: str, selected_make: str = "", selected_model: str = "") -> str:
-    """Render separate make/model dropdowns with custom values for rare vehicles."""
-    make_is_custom = selected_make == "__custom__" or (selected_make and selected_make not in CRM_VEHICLE_MODELS)
-    make_value = "__custom__" if make_is_custom else selected_make
-    model_value = selected_model
-    make_options = '<option value="">— Выберите марку —</option>' + "".join(
-        f'<option value="{crm_e(make)}"{" selected" if make == make_value else ""}>{crm_e(make)}</option>'
-        for make in CRM_VEHICLE_MAKES
-    ) + f'<option value="__custom__"{" selected" if make_is_custom else ""}>Другая марка</option>'
-    catalog_json = json.dumps(CRM_VEHICLE_MODELS, ensure_ascii=False).replace("</", "<\\/")
+def crm_vehicle_make_model_fields(
+    known_values: list[str] | None = None,
+    selected_value: str = "",
+    prefix: str = "vehicle",
+) -> str:
+    """Render linked make/model selects plus custom text inputs."""
+    catalog = {make: list(models) for make, models in CRM_VEHICLE_MODELS.items()}
+    custom_brands: list[str] = []
+    for raw in known_values or []:
+        make, model = crm_split_make_model(raw)
+        if not make:
+            continue
+        if make not in catalog:
+            if make not in custom_brands:
+                custom_brands.append(make)
+            catalog.setdefault(make, [])
+        if model and model.casefold() not in {x.casefold() for x in catalog[make]}:
+            catalog[make].append(model)
+
+    selected_make, selected_model = crm_split_make_model(selected_value)
+    make_is_catalog = selected_make in catalog
+    make_select_value = selected_make if make_is_catalog else ("__custom__" if selected_make else "")
+    make_custom_value = "" if make_is_catalog else selected_make
+    model_is_catalog = bool(selected_model and make_is_catalog and selected_model.casefold() in {x.casefold() for x in catalog.get(selected_make, [])})
+    model_select_value = selected_model if model_is_catalog else ("__custom__" if selected_model else "")
+    model_custom_value = "" if model_is_catalog else selected_model
+
+    brand_options = '<option value="">— Выберите марку —</option>'
+    for make in catalog:
+        brand_options += f'<option value="{crm_e(make)}"{" selected" if make == make_select_value else ""}>{crm_e(make)}</option>'
+    brand_options += f'<option value="__custom__"{" selected" if make_select_value == "__custom__" else ""}>Другая марка</option>'
+
+    map_json = json.dumps(catalog, ensure_ascii=False).replace("</", "<\\/")
+    make_id = f"{prefix}_make"
+    model_id = f"{prefix}_model"
+    make_custom_id = f"{prefix}_make_custom_wrap"
+    model_custom_id = f"{prefix}_model_custom_wrap"
     model_options = '<option value="">— Сначала выберите марку —</option>'
-    if selected_make and not make_is_custom:
-        known_models = CRM_VEHICLE_MODELS.get(selected_make, [])
-        model_options = '<option value="">— Выберите модель —</option>' + "".join(
-            f'<option value="{crm_e(model)}"{" selected" if model == model_value else ""}>{crm_e(model)}</option>'
-            for model in known_models
+    if model_is_catalog:
+        model_options = ''.join(
+            f'<option value="{crm_e(m)}"{" selected" if m.casefold() == selected_model.casefold() else ""}>{crm_e(m)}</option>'
+            for m in catalog.get(selected_make, [])
         )
-        if model_value and model_value not in known_models:
-            model_options += '<option value="__custom__" selected>Другая модель</option>'
-        else:
-            model_options += '<option value="__custom__">Другая модель</option>'
-    elif make_is_custom:
-        model_options = '<option value="__custom__" selected>Указать модель вручную</option>'
-    custom_make_hidden = "" if make_is_custom else " hidden"
-    custom_model_selected = make_is_custom or (model_value and model_value not in CRM_VEHICLE_MODELS.get(selected_make, []))
-    custom_model_hidden = "" if custom_model_selected else " hidden"
-    custom_make_value = selected_make if make_is_custom else ""
-    custom_model_value = selected_model if custom_model_selected else ""
-    return f"""<label>Марка<select name="{crm_e(prefix)}_make" id="{crm_e(prefix)}_make">{make_options}</select></label>
-    <label>Модель<select name="{crm_e(prefix)}_model" id="{crm_e(prefix)}_model">{model_options}</select></label>
-    <label id="{crm_e(prefix)}_make_custom_wrap"{custom_make_hidden}>Другая марка<input name="{crm_e(prefix)}_make_custom" id="{crm_e(prefix)}_make_custom" maxlength="80" value="{crm_input_value(custom_make_value)}" placeholder="Введите марку"></label>
-    <label id="{crm_e(prefix)}_model_custom_wrap"{custom_model_hidden}>Другая модель<input name="{crm_e(prefix)}_model_custom" id="{crm_e(prefix)}_model_custom" maxlength="80" value="{crm_input_value(custom_model_value)}" placeholder="Введите модель"></label>
-    <script>
+        model_options = '<option value="">— Выберите модель —</option>' + model_options + '<option value="__custom__">Другая модель</option>'
+    elif selected_model:
+        model_options = '<option value="">— Выберите модель —</option><option value="__custom__" selected>Другая модель</option>'
+
+    script = f"""<script>
     (() => {{
-      const catalog = {catalog_json};
-      const make = document.getElementById({json.dumps(prefix + "_make")});
-      const model = document.getElementById({json.dumps(prefix + "_model")});
-      const makeWrap = document.getElementById({json.dumps(prefix + "_make_custom_wrap")});
-      const modelWrap = document.getElementById({json.dumps(prefix + "_model_custom_wrap")});
-      const initialModel = {json.dumps(selected_model)};
-      function refreshModels(preserve) {{
-        const brand = make.value;
-        makeWrap.hidden = brand !== "__custom__";
-        const list = catalog[brand] || [];
-        model.innerHTML = "";
-        const first = document.createElement("option");
-        first.value = ""; first.textContent = "— Выберите модель —"; model.appendChild(first);
-        list.forEach(item => {{ const option = document.createElement("option"); option.value = item; option.textContent = item; model.appendChild(option); }});
-        const oldValue = preserve || initialModel;
-        const other = document.createElement("option"); other.value = "__custom__"; other.textContent = "Другая модель"; model.appendChild(other);
-        model.disabled = !brand;
-        if (brand === "__custom__" || (oldValue && !list.includes(oldValue))) {{ model.value = "__custom__"; model.disabled = false; }}
-        else if (oldValue) model.value = oldValue;
-        modelWrap.hidden = model.value !== "__custom__";
-      }}
-      make.addEventListener("change", () => {{ refreshModels(""); document.getElementById({json.dumps(prefix + "_model_custom")}).value = ""; document.getElementById({json.dumps(prefix + "_make_custom")}).value = ""; }});
-      model.addEventListener("change", () => {{ modelWrap.hidden = model.value !== "__custom__"; }});
-      if (make.value) refreshModels(initialModel);
-      else {{ model.disabled = true; modelWrap.hidden = true; makeWrap.hidden = true; }}
+      const catalog = {map_json};
+      const make = document.getElementById({json.dumps(make_id)});
+      const model = document.getElementById({json.dumps(model_id)});
+      const makeCustomWrap = document.getElementById({json.dumps(make_custom_id)});
+      const modelCustomWrap = document.getElementById({json.dumps(model_custom_id)});
+      const initialModel = {json.dumps(model_select_value, ensure_ascii=False)};
+      const addOption = (select, label, value, selected=false) => {{
+        const option = document.createElement('option'); option.value = value; option.textContent = label; option.selected = selected; select.appendChild(option);
+      }};
+      const refreshModels = (selected='') => {{
+        model.innerHTML = '';
+        if (!make.value) {{
+          addOption(model, '— Сначала выберите марку —', ''); model.disabled = true;
+        }} else if (make.value === '__custom__') {{
+          addOption(model, '— Укажите модель —', '');
+          addOption(model, 'Другая модель', '__custom__', selected === '__custom__');
+          model.disabled = false;
+        }} else {{
+          addOption(model, '— Выберите модель —', '');
+          (catalog[make.value] || []).forEach(item => addOption(model, item, item, item.toLowerCase() === String(selected).toLowerCase()));
+          addOption(model, 'Другая модель', '__custom__', selected === '__custom__');
+          model.disabled = false;
+        }}
+        modelCustomWrap.hidden = model.value !== '__custom__';
+      }};
+      const syncMake = () => {{ makeCustomWrap.hidden = make.value !== '__custom__'; refreshModels(''); }};
+      make.addEventListener('change', syncMake);
+      model.addEventListener('change', () => {{ modelCustomWrap.hidden = model.value !== '__custom__'; }});
+      makeCustomWrap.hidden = make.value !== '__custom__';
+      if (make.value) {{ refreshModels(initialModel); }}
+      else {{ model.disabled = true; modelCustomWrap.hidden = true; }}
+      if (initialModel === '__custom__') modelCustomWrap.hidden = false;
     }})();
     </script>"""
 
+    return f"""<div class="form-grid">
+      <label>Марка автомобиля<select name="{make_id}" id="{make_id}">{brand_options}</select></label>
+      <label id="{make_custom_id}" hidden>Другая марка<input name="{prefix}_make_custom" maxlength="80" value="{crm_input_value(make_custom_value)}" placeholder="Введите марку"></label>
+      <label>Модель автомобиля<select name="{model_id}" id="{model_id}"{" disabled" if not make_select_value or make_select_value == "__custom__" else ""}>{model_options}</select></label>
+      <label id="{model_custom_id}" hidden>Другая модель<input name="{prefix}_model_custom" maxlength="100" value="{crm_input_value(model_custom_value)}" placeholder="Введите модель"></label>
+    </div>{script}"""
 
-def crm_read_vehicle_make_model(data: Any, prefix: str) -> str | None:
-    """Validate and combine selected make and model into the existing DB label."""
-    make_choice = str(data.get(f"{prefix}_make", "")).strip()
-    model_choice = str(data.get(f"{prefix}_model", "")).strip()
-    if not make_choice and not model_choice:
-        return None
-    if make_choice == "__custom__":
+
+def crm_parse_vehicle_make_model(data: Any, prefix: str = "vehicle") -> str | None:
+    """Read separate make/model fields and return the legacy combined DB value."""
+    make = str(data.get(f"{prefix}_make", "")).strip()[:80]
+    model = str(data.get(f"{prefix}_model", "")).strip()[:100]
+    if make == "__custom__":
         make = str(data.get(f"{prefix}_make_custom", "")).strip()[:80]
-    elif make_choice in CRM_VEHICLE_MODELS:
-        make = make_choice
-    else:
-        raise ValueError("Выберите марку автомобиля из списка.")
-    if model_choice == "__custom__":
-        model = str(data.get(f"{prefix}_model_custom", "")).strip()[:80]
-    elif make_choice in CRM_VEHICLE_MODELS and model_choice in CRM_VEHICLE_MODELS[make_choice]:
-        model = model_choice
-    else:
-        raise ValueError("Выберите модель для выбранной марки.")
+    if model == "__custom__":
+        model = str(data.get(f"{prefix}_model_custom", "")).strip()[:100]
+    if not make and not model:
+        return None
     if not make or not model:
-        raise ValueError("Выберите марку и модель автомобиля.")
-    return f"{make} {model}"[:160]
+        raise ValueError("Выберите и марку, и модель автомобиля.")
+    return f"{make} {model}".strip()[:180]
 
 
 async def crm_client_card(request: web.Request) -> web.Response:
@@ -3121,29 +3145,8 @@ async def crm_booking_start(request: web.Request) -> web.Response:
                ORDER BY BTRIM(make_model) LIMIT 300"""
         )
 
-    # В выпадающем списке сначала показываем реальные модели из базы,
-    # а затем популярные марки как варианты для нового автомобиля.
-    vehicle_choices = []
-    seen_vehicle_choices = set()
-    for row in known_vehicle_models:
-        model = str(row["make_model"] or "").strip()
-        if model and model.casefold() not in seen_vehicle_choices:
-            vehicle_choices.append(model)
-            seen_vehicle_choices.add(model.casefold())
-    common_vehicle_makes = [
-        "Lada", "Toyota", "Kia", "Hyundai", "Renault", "Volkswagen",
-        "Nissan", "Chevrolet", "Ford", "Mazda", "Mitsubishi", "Honda",
-        "BMW", "Mercedes-Benz", "Audi", "Skoda", "Chery", "Haval",
-        "Geely", "ГАЗ", "УАЗ"
-    ]
-    for make in common_vehicle_makes:
-        if make.casefold() not in seen_vehicle_choices:
-            vehicle_choices.append(make)
-            seen_vehicle_choices.add(make.casefold())
-    vehicle_model_options = '<option value="">— Выберите автомобиль —</option>' + ''.join(
-        f'<option value="{crm_e(model)}">{crm_e(model)}</option>'
-        for model in vehicle_choices
-    ) + '<option value="__custom__">Другая марка / модель — указать вручную</option>'
+    known_vehicle_values = [str(row["make_model"] or "").strip() for row in known_vehicle_models if row["make_model"]]
+    vehicle_fields_html = crm_vehicle_make_model_fields(known_vehicle_values, prefix="vehicle")
 
     rows_html = "".join(
         f'<tr><td><a href="/crm/client/{r["id"]}">{crm_e(r["name"] or "Клиент без имени")} · #{r["id"]}</a></td>'
@@ -3165,7 +3168,7 @@ async def crm_booking_start(request: web.Request) -> web.Response:
         <div class="form-grid">
           <label>Имя владельца *<input name="name" maxlength="120" required placeholder="Например, Иван Петров"></label>
           <label>Телефон *<input name="phone" type="tel" maxlength="32" required placeholder="+7 937 123-45-67"></label>
-          {crm_vehicle_picker("manual_vehicle")}
+          {vehicle_fields_html}
           <label>Государственный номер<input name="plate_number" maxlength="20" placeholder="Например, А123ВС 102"></label>
           <label>VIN (необязательно)<input name="vin" maxlength="17" placeholder="17 символов"></label>
           <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" placeholder="Например, 125000"></label>
@@ -3202,19 +3205,20 @@ async def crm_create_manual_booking(request: web.Request) -> web.Response:
     raw_phone = str(data.get("phone", "")).strip()[:32]
     phone = phone_from(raw_phone)
     try:
-        make_model = crm_read_vehicle_make_model(data, "manual_vehicle")
+        if "vehicle_make" in data or "vehicle_model" in data:
+            make_model = crm_parse_vehicle_make_model(data, prefix="vehicle")
+        else:
+            # Backward compatibility with forms opened before this update.
+            make_model_choice = str(data.get("make_model_choice", "")).strip()[:180]
+            make_model_custom = str(data.get("make_model_custom", "")).strip()[:180]
+            if make_model_choice == "__custom__":
+                make_model = make_model_custom or None
+            elif make_model_choice:
+                make_model = make_model_choice
+            else:
+                make_model = str(data.get("make_model", "")).strip()[:180] or None
     except ValueError as exc:
         return crm_form_error("Запись не создана", str(exc), "/crm/booking")
-    if make_model is None:
-        # Backward compatibility with forms opened before this update.
-        old_choice = str(data.get("make_model_choice", "")).strip()[:180]
-        old_custom = str(data.get("make_model_custom", "")).strip()[:180]
-        if old_choice == "__custom__":
-            make_model = old_custom or None
-        elif old_choice:
-            make_model = old_choice
-        else:
-            make_model = str(data.get("make_model", "")).strip()[:180] or None
     plate_number = re.sub(r"\s+", " ", str(data.get("plate_number", "")).strip().upper())[:20] or None
     vin = str(data.get("vin", "")).strip().upper() or None
     service_name = str(data.get("service_name", "")).strip()[:180]
@@ -3494,10 +3498,13 @@ async def crm_vehicle_edit(request: web.Request) -> web.Response:
         vehicle = await c.fetchrow("SELECT id,make_model,plate_number,vin,mileage_km,status,next_service_date FROM vehicles WHERE id=$1 AND customer_id=$2", vehicle_id, customer_id)
     if not vehicle:
         raise web.HTTPNotFound()
+    vehicle_fields_html = crm_vehicle_make_model_fields(
+        selected_value=str(vehicle["make_model"] or ""), prefix="edit_vehicle"
+    )
     content = f'''<div class="toolbar"><h1>Редактирование автомобиля #{vehicle_id}</h1><a class="btn btn-light" href="/crm/client/{customer_id}">← Карточка клиента</a></div>
     <section class="card"><form method="post" action="/crm/client/{customer_id}/vehicle/{vehicle_id}/update">{crm_csrf_field(request)}
-    <div class="form-grid">{crm_vehicle_picker("edit_vehicle", *crm_split_vehicle_make_model(vehicle["make_model"]))}
-    <label>Государственный номер<input name="plate_number" maxlength="20" value="{crm_input_value(vehicle["plate_number"])}" placeholder="Например, А123ВС 102"></label>
+    {vehicle_fields_html}
+    <div class="form-grid"><label>Государственный номер<input name="plate_number" maxlength="20" value="{crm_input_value(vehicle["plate_number"])}" placeholder="Например, А123ВС 102"></label>
     <label>VIN<input name="vin" maxlength="17" value="{crm_input_value(vehicle["vin"])}" placeholder="17 символов"></label>
     <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" value="{crm_input_value(vehicle["mileage_km"])}"></label>
     <label>Статус автомобиля{crm_vehicle_status_select("status", vehicle["status"])}</label>
@@ -3517,11 +3524,12 @@ async def crm_update_vehicle(request: web.Request) -> web.Response:
     if not crm_csrf_valid(request, data):
         raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
     try:
-        make_model = crm_read_vehicle_make_model(data, "edit_vehicle")
+        if "edit_vehicle_make" in data or "edit_vehicle_model" in data:
+            make_model = crm_parse_vehicle_make_model(data, prefix="edit_vehicle")
+        else:
+            make_model = str(data.get("make_model", "")).strip()[:160] or None
     except ValueError as exc:
         return crm_form_error("Автомобиль не сохранён", str(exc), f"/crm/client/{customer_id}/vehicle/{vehicle_id}/edit")
-    if make_model is None:
-        make_model = str(data.get("make_model", "")).strip()[:160] or None
     vin = str(data.get("vin", "")).strip().upper() or None
     plate_number = re.sub(r"\s+", " ", str(data.get("plate_number", "")).strip().upper())[:20] or None
     mileage_text = str(data.get("mileage_km", "")).strip()
