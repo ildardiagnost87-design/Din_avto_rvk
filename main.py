@@ -638,6 +638,7 @@ async def init_db():
         ALTER TABLE leads ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
         ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'не указан';
         ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS next_service_date DATE;
+        ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS plate_number TEXT;
         CREATE TABLE IF NOT EXISTS work_orders(
           id BIGSERIAL PRIMARY KEY,
           customer_id BIGINT REFERENCES customers(id) ON DELETE CASCADE,
@@ -2835,24 +2836,25 @@ async def crm_clients(request: web.Request) -> web.Response:
     q = (request.query.get("q") or "").strip()[:100]
     pattern = f"%{q}%"
     async with pool.acquire() as c:
-        rows = await c.fetch("""SELECT c.id,c.name,c.phone,c.updated_at,v.make_model,v.mileage_km,v.status,v.next_service_date
+        rows = await c.fetch("""SELECT c.id,c.name,c.phone,c.updated_at,v.make_model,v.plate_number,v.mileage_km,v.status,v.next_service_date
             FROM customers c LEFT JOIN LATERAL
-            (SELECT make_model,mileage_km,status,next_service_date FROM vehicles WHERE customer_id=c.id ORDER BY id DESC LIMIT 1) v ON TRUE
+            (SELECT make_model,plate_number,mileage_km,status,next_service_date FROM vehicles WHERE customer_id=c.id ORDER BY id DESC LIMIT 1) v ON TRUE
             WHERE ($1='' OR COALESCE(c.name,'') ILIKE $2 OR COALESCE(c.phone,'') ILIKE $2
-              OR COALESCE(c.phone_normalized,'') ILIKE $2 OR COALESCE(v.make_model,'') ILIKE $2)
+              OR COALESCE(c.phone_normalized,'') ILIKE $2 OR COALESCE(v.make_model,'') ILIKE $2
+              OR COALESCE(v.plate_number,'') ILIKE $2)
             ORDER BY c.updated_at DESC LIMIT 200""", q, pattern)
     rows_html = "".join(
         f'<tr><td><a href="/crm/client/{r["id"]}">#{r["id"]} · {crm_e(r["name"])}</a></td>'
-        f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["make_model"])}</td>'
+        f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["make_model"])}</td><td>{crm_e(r["plate_number"] or "—")}</td>'
         f'<td>{crm_km(r["mileage_km"])}</td>'
         f'<td>{crm_e(r["status"])}</td><td>{crm_date(r["next_service_date"])}</td><td>{crm_datetime(r["updated_at"])}</td>'
         f'<td><a class="btn btn-booking" href="/crm/client/{r["id"]}/booking">📅 Записать клиента</a>'
         f'{crm_delete_form(request, f"/crm/client/{r["id"]}/delete", "Удалить карточку клиента вместе с автомобилями, заявками и историей работ? Это действие нельзя отменить.")}</td></tr>' for r in rows)
     if not rows:
-        rows_html = '<tr><td colspan="8" class="empty">Клиенты не найдены.</td></tr>'
+        rows_html = '<tr><td colspan="9" class="empty">Клиенты не найдены.</td></tr>'
     deleted_notice = '<div class="notice">Карточка клиента и связанные записи удалены.</div>' if request.query.get("deleted") == "1" else ""
-    content = f'''{deleted_notice}<div class="toolbar"><h1>Клиенты</h1><a class="btn btn-booking" href="/crm/booking">➕ Прямая запись клиента</a></div><div class="toolbar"><form class="search" method="get" action="/crm/clients"><input name="q" value="{crm_e(q if q else "")}" placeholder="Имя, телефон или автомобиль"><button>Поиск</button></form><span class="muted">Показано: {len(rows)} (максимум 200)</span></div>
-    <div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Статус авто</th><th>Следующее ТО</th><th>Обновлён</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
+    content = f'''{deleted_notice}<div class="toolbar"><h1>Клиенты</h1><a class="btn btn-booking" href="/crm/booking">➕ Прямая запись клиента</a></div><div class="toolbar"><form class="search" method="get" action="/crm/clients"><input name="q" value="{crm_e(q if q else "")}" placeholder="Имя, телефон, автомобиль или госномер"><button>Поиск</button></form><span class="muted">Показано: {len(rows)} (максимум 200)</span></div>
+    <div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Госномер</th><th>Пробег</th><th>Статус авто</th><th>Следующее ТО</th><th>Обновлён</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
     return crm_html_response(crm_layout("Клиенты", content, "clients"))
 
 
@@ -2868,7 +2870,7 @@ async def crm_client_card(request: web.Request) -> web.Response:
         customer = await c.fetchrow("SELECT id,name,phone,created_at,updated_at FROM customers WHERE id=$1", customer_id)
         if not customer:
             raise web.HTTPNotFound()
-        vehicles = await c.fetch("SELECT id,make_model,vin,mileage_km,status,next_service_date,created_at FROM vehicles WHERE customer_id=$1 ORDER BY id DESC", customer_id)
+        vehicles = await c.fetch("SELECT id,make_model,plate_number,vin,mileage_km,status,next_service_date,created_at FROM vehicles WHERE customer_id=$1 ORDER BY id DESC", customer_id)
         channels = await c.fetch("SELECT platform,username,platform_user_id FROM customer_channels WHERE customer_id=$1 ORDER BY id", customer_id)
         leads_rows = await c.fetch("""SELECT l.id,l.vehicle_id,l.platform,l.details,l.complaint,l.service_name,l.request_type,l.status,
             l.appointment_date,l.requested_appointment,l.created_at,v.make_model vehicle_make_model
@@ -2876,12 +2878,12 @@ async def crm_client_card(request: web.Request) -> web.Response:
             WHERE l.customer_id=$1 ORDER BY l.created_at DESC LIMIT 50""", customer_id)
         work_rows = await c.fetch("SELECT w.id,w.work_description,w.amount,w.status,w.next_service_date,w.created_at,v.make_model FROM work_orders w LEFT JOIN vehicles v ON v.id=w.vehicle_id WHERE w.customer_id=$1 ORDER BY w.created_at DESC LIMIT 100", customer_id)
     vehicle_html = "".join(
-        f'<tr><td>{crm_e(v["make_model"])}</td><td>{crm_e(v["vin"])}</td><td>{crm_km(v["mileage_km"])}</td>'
+        f'<tr><td>{crm_e(v["make_model"])}</td><td>{crm_e(v["plate_number"] or "—")}</td><td>{crm_e(v["vin"])}</td><td>{crm_km(v["mileage_km"])}</td>'
         f'<td>{crm_e(v["status"])}</td><td>{crm_date(v["next_service_date"])}</td>'
         f'<td><a class="btn btn-light" href="/crm/client/{customer_id}/vehicle/{v["id"]}/edit">Изменить</a>'
         f'{crm_delete_form(request, f"/crm/client/{customer_id}/vehicle/{v["id"]}/delete", "Удалить этот автомобиль? История выполненных работ сохранится, но автомобиль будет отвязан.")}</td></tr>' for v in vehicles)
     if not vehicle_html:
-        vehicle_html = '<tr><td colspan="6" class="empty">Автомобили пока не сохранены.</td></tr>'
+        vehicle_html = '<tr><td colspan="7" class="empty">Автомобили пока не сохранены.</td></tr>'
     work_html = "".join(
         f'<tr><td>{crm_datetime(w["created_at"])}</td><td>{crm_e(w["make_model"])}</td><td>{crm_e(w["work_description"])}</td>'
         f'<td>{crm_money(w["amount"])}</td><td>{crm_e(w["status"])}</td><td>{crm_date(w["next_service_date"])}</td>'
@@ -2917,7 +2919,7 @@ async def crm_client_card(request: web.Request) -> web.Response:
     content = f'''{notice}<div class="toolbar"><div><h1>{crm_e(customer["name"] or "Клиент")} <span class="muted">#{customer_id}</span></h1><div class="muted">Создан: {crm_datetime(customer["created_at"])} · Обновлён: {crm_datetime(customer["updated_at"])}</div></div><div class="form-actions"><a class="btn btn-booking" href="/crm/client/{customer_id}/booking">📅 Записать клиента</a><a class="btn btn-light" href="/crm/clients">← К списку клиентов</a>{customer_delete}</div></div>
     <section class="grid"><div class="card"><div class="muted">Телефон</div><div style="font-size:21px;font-weight:700">{crm_e(customer["phone"])}</div></div><div class="card"><div class="muted">Каналы связи</div><div>{channels_text}</div></div><div class="card"><div class="muted">Автомобилей</div><div class="stat">{len(vehicles)}</div></div><div class="card"><div class="muted">Обращений</div><div class="stat">{len(leads_rows)}</div></div></section>
     {customer_edit}
-    <section class="card section"><h2>Автомобили</h2><div class="table-wrap"><table><thead><tr><th>Марка и модель</th><th>VIN</th><th>Пробег</th><th>Статус</th><th>Следующее ТО</th><th>Действие</th></tr></thead><tbody>{vehicle_html}</tbody></table></div></section>
+    <section class="card section"><h2>Автомобили</h2><div class="table-wrap"><table><thead><tr><th>Марка и модель</th><th>Госномер</th><th>VIN</th><th>Пробег</th><th>Статус</th><th>Следующее ТО</th><th>Действие</th></tr></thead><tbody>{vehicle_html}</tbody></table></div></section>
     <section class="card section"><h2>Добавить выполненную работу</h2><form method="post" action="/crm/client/{customer_id}/work">{crm_csrf_field(request)}<div class="form-grid"><label>Автомобиль<select name="vehicle_id">{vehicle_options}</select></label><label>Выполненная работа<input name="work_description" maxlength="1000" required placeholder="Например, замена масла"></label><label>Стоимость, ₽<input name="amount" inputmode="decimal" placeholder="Например, 4500"></label><label>Статус<select name="status"><option>выполнено</option><option>в работе</option><option>ожидает</option><option>отменено</option></select></label><label>Следующее ТО<input name="next_service_date" type="date"></label></div><div class="form-actions"><button type="submit">Сохранить работу</button><span class="muted">Запись попадёт в историю клиента.</span></div></form></section>
     <section class="card section"><h2>История выполненных работ</h2><div class="table-wrap"><table><thead><tr><th>Дата</th><th>Автомобиль</th><th>Работа</th><th>Стоимость</th><th>Статус</th><th>Следующее ТО</th><th>Действие</th></tr></thead><tbody>{work_html}</tbody></table></div></section>
     <section class="card section"><h2>История обращений и записей</h2><div class="table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Канал</th><th>Жалоба / услуга</th><th>Автомобиль</th><th>Статус</th><th>Дата записи</th><th>Действие</th></tr></thead><tbody>{lead_html}</tbody></table></div></section>'''
@@ -2935,22 +2937,23 @@ async def crm_booking_start(request: web.Request) -> web.Response:
     async with pool.acquire() as c:
         rows = await c.fetch(
             """SELECT c.id,c.name,c.phone,
-                      (SELECT v.make_model FROM vehicles v WHERE v.customer_id=c.id ORDER BY v.id DESC LIMIT 1) AS make_model
+                      (SELECT v.make_model FROM vehicles v WHERE v.customer_id=c.id ORDER BY v.id DESC LIMIT 1) AS make_model,
+                      (SELECT v.plate_number FROM vehicles v WHERE v.customer_id=c.id ORDER BY v.id DESC LIMIT 1) AS plate_number
                FROM customers c
                WHERE ($1='' OR COALESCE(c.name,'') ILIKE $2 OR COALESCE(c.phone,'') ILIKE $2
-                      OR EXISTS (SELECT 1 FROM vehicles v WHERE v.customer_id=c.id AND COALESCE(v.make_model,'') ILIKE $2))
+                      OR EXISTS (SELECT 1 FROM vehicles v WHERE v.customer_id=c.id AND (COALESCE(v.make_model,'') ILIKE $2 OR COALESCE(v.plate_number,'') ILIKE $2)))
                ORDER BY c.updated_at DESC LIMIT 200""",
             q, pattern,
         )
 
     rows_html = "".join(
         f'<tr><td><a href="/crm/client/{r["id"]}">{crm_e(r["name"] or "Клиент без имени")} · #{r["id"]}</a></td>'
-        f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["make_model"] or "—")}</td>'
+        f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["make_model"] or "—")}</td><td>{crm_e(r["plate_number"] or "—")}</td>'
         f'<td><a class="btn btn-booking" href="/crm/client/{r["id"]}/booking">📅 Записать этого клиента</a></td></tr>'
         for r in rows
     )
     if not rows:
-        rows_html = '<tr><td colspan="4" class="empty">В базе пока нет клиентов. Создайте новую запись в форме выше — клиент автоматически появится в базе.</td></tr>'
+        rows_html = '<tr><td colspan="5" class="empty">В базе пока нет клиентов. Создайте новую запись в форме выше — клиент автоматически появится в базе.</td></tr>'
 
     content = f'''<div class="toolbar"><div><h1>Новая запись</h1>
     <p class="muted">Вы можете самостоятельно записать нового клиента — ждать обращения через Telegram или MAX не нужно.</p></div>
@@ -2964,6 +2967,7 @@ async def crm_booking_start(request: web.Request) -> web.Response:
           <label>Имя владельца *<input name="name" maxlength="120" required placeholder="Например, Иван Петров"></label>
           <label>Телефон *<input name="phone" type="tel" maxlength="32" required placeholder="+7 937 123-45-67"></label>
           <label>Марка и модель автомобиля<input name="make_model" maxlength="180" placeholder="Например, Lada Vesta"></label>
+          <label>Государственный номер<input name="plate_number" maxlength="20" placeholder="Например, А123ВС 102"></label>
           <label>VIN (необязательно)<input name="vin" maxlength="17" placeholder="17 символов"></label>
           <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" placeholder="Например, 125000"></label>
           <label>Дата и время визита *<input name="appointment_datetime" type="datetime-local" required></label>
@@ -2978,9 +2982,9 @@ async def crm_booking_start(request: web.Request) -> web.Response:
     <section class="section">
       <div class="toolbar"><div><h2>Записать клиента, который уже есть в базе</h2><p class="muted">Найдите существующую карточку и добавьте новый визит к ней.</p></div></div>
       <div class="card"><form class="search" method="get" action="/crm/booking">
-        <input name="q" value="{crm_e(q)}" placeholder="Поиск по имени, телефону или автомобилю"><button type="submit">Найти</button>
+        <input name="q" value="{crm_e(q)}" placeholder="Поиск по имени, телефону, автомобилю или госномеру"><button type="submit">Найти</button>
       </form></div>
-      <div class="card table-wrap section"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>
+      <div class="card table-wrap section"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Госномер</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>
     </section>'''
     return crm_html_response(crm_layout("Новая запись", content, "booking"))
 
@@ -2998,6 +3002,7 @@ async def crm_create_manual_booking(request: web.Request) -> web.Response:
     raw_phone = str(data.get("phone", "")).strip()[:32]
     phone = phone_from(raw_phone)
     make_model = str(data.get("make_model", "")).strip()[:180] or None
+    plate_number = re.sub(r"\s+", " ", str(data.get("plate_number", "")).strip().upper())[:20] or None
     vin = str(data.get("vin", "")).strip().upper() or None
     service_name = str(data.get("service_name", "")).strip()[:180]
     complaint = str(data.get("complaint", "")).strip()[:4000] or None
@@ -3056,28 +3061,38 @@ async def crm_create_manual_booking(request: web.Request) -> web.Response:
 
                 vehicle_id = None
                 vehicle_name = "не указан"
-                if make_model:
-                    existing_vehicle = await c.fetchrow(
-                        """SELECT id,make_model FROM vehicles
-                           WHERE customer_id=$1 AND LOWER(COALESCE(make_model,''))=LOWER($2)
-                           ORDER BY id DESC LIMIT 1 FOR UPDATE""",
-                        customer_id, make_model,
-                    )
+                if any((make_model, plate_number, vin, mileage is not None)):
+                    existing_vehicle = None
+                    if plate_number:
+                        existing_vehicle = await c.fetchrow(
+                            """SELECT id,make_model FROM vehicles
+                               WHERE customer_id=$1 AND UPPER(BTRIM(COALESCE(plate_number,'')))=UPPER($2)
+                               ORDER BY id DESC LIMIT 1 FOR UPDATE""",
+                            customer_id, plate_number,
+                        )
+                    if not existing_vehicle and make_model:
+                        existing_vehicle = await c.fetchrow(
+                            """SELECT id,make_model FROM vehicles
+                               WHERE customer_id=$1 AND LOWER(COALESCE(make_model,''))=LOWER($2)
+                               ORDER BY id DESC LIMIT 1 FOR UPDATE""",
+                            customer_id, make_model,
+                        )
                     if existing_vehicle:
                         vehicle_id = int(existing_vehicle["id"])
                         await c.execute(
-                            """UPDATE vehicles SET vin=COALESCE($1,vin), mileage_km=COALESCE($2,mileage_km),
-                               updated_at=NOW() WHERE id=$3""",
-                            vin, mileage, vehicle_id,
+                            """UPDATE vehicles SET make_model=COALESCE($1,make_model),
+                               vin=COALESCE($2,vin), mileage_km=COALESCE($3,mileage_km),
+                               plate_number=COALESCE($4,plate_number), updated_at=NOW() WHERE id=$5""",
+                            make_model, vin, mileage, plate_number, vehicle_id,
                         )
-                        vehicle_name = existing_vehicle["make_model"] or make_model
+                        vehicle_name = existing_vehicle["make_model"] or make_model or plate_number or "не указан"
                     else:
                         vehicle_id = await c.fetchval(
-                            """INSERT INTO vehicles(customer_id,make_model,vin,mileage_km)
-                               VALUES($1,$2,$3,$4) RETURNING id""",
-                            customer_id, make_model, vin, mileage,
+                            """INSERT INTO vehicles(customer_id,make_model,vin,mileage_km,plate_number)
+                               VALUES($1,$2,$3,$4,$5) RETURNING id""",
+                            customer_id, make_model, vin, mileage, plate_number,
                         )
-                        vehicle_name = make_model
+                        vehicle_name = make_model or plate_number or "не указан"
 
                 details_parts = [
                     "Прямая запись создана владельцем из веб-панели CRM.",
@@ -3087,6 +3102,8 @@ async def crm_create_manual_booking(request: web.Request) -> web.Response:
                     f"Вид работ: {service_name}",
                     f"Дата и время визита: {appointment_label}",
                 ]
+                if plate_number:
+                    details_parts.append(f"Государственный номер: {plate_number}")
                 if vin:
                     details_parts.append(f"VIN: {vin}")
                 if mileage is not None:
@@ -3119,10 +3136,11 @@ async def crm_booking_page(request: web.Request) -> web.Response:
         customer = await c.fetchrow("SELECT id,name,phone FROM customers WHERE id=$1", customer_id)
         if not customer:
             raise web.HTTPNotFound()
-        vehicles = await c.fetch("SELECT id,make_model,vin FROM vehicles WHERE customer_id=$1 ORDER BY id DESC", customer_id)
+        vehicles = await c.fetch("SELECT id,make_model,plate_number,vin FROM vehicles WHERE customer_id=$1 ORDER BY id DESC", customer_id)
 
     vehicle_options = '<option value="">Автомобиль не выбран</option>' + "".join(
         f'<option value="{v["id"]}">{crm_e(v["make_model"] or "Автомобиль без названия")}'
+        f'{(" · " + crm_e(v["plate_number"])) if v["plate_number"] else ""}'
         f'{(" · VIN " + crm_e(v["vin"])) if v["vin"] else ""} (ID {v["id"]})</option>'
         for v in vehicles
     )
@@ -3249,12 +3267,13 @@ async def crm_vehicle_edit(request: web.Request) -> web.Response:
     customer_id = int(request.match_info["customer_id"])
     vehicle_id = int(request.match_info["vehicle_id"])
     async with pool.acquire() as c:
-        vehicle = await c.fetchrow("SELECT id,make_model,vin,mileage_km,status,next_service_date FROM vehicles WHERE id=$1 AND customer_id=$2", vehicle_id, customer_id)
+        vehicle = await c.fetchrow("SELECT id,make_model,plate_number,vin,mileage_km,status,next_service_date FROM vehicles WHERE id=$1 AND customer_id=$2", vehicle_id, customer_id)
     if not vehicle:
         raise web.HTTPNotFound()
     content = f'''<div class="toolbar"><h1>Редактирование автомобиля #{vehicle_id}</h1><a class="btn btn-light" href="/crm/client/{customer_id}">← Карточка клиента</a></div>
     <section class="card"><form method="post" action="/crm/client/{customer_id}/vehicle/{vehicle_id}/update">{crm_csrf_field(request)}
     <div class="form-grid"><label>Марка и модель<input name="make_model" maxlength="160" value="{crm_input_value(vehicle["make_model"])}" required></label>
+    <label>Государственный номер<input name="plate_number" maxlength="20" value="{crm_input_value(vehicle["plate_number"])}" placeholder="Например, А123ВС 102"></label>
     <label>VIN<input name="vin" maxlength="17" value="{crm_input_value(vehicle["vin"])}" placeholder="17 символов"></label>
     <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" value="{crm_input_value(vehicle["mileage_km"])}"></label>
     <label>Статус автомобиля<input name="status" maxlength="80" value="{crm_input_value(vehicle["status"])}" placeholder="Например, готов к выдаче"></label>
@@ -3275,6 +3294,7 @@ async def crm_update_vehicle(request: web.Request) -> web.Response:
         raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
     make_model = str(data.get("make_model", "")).strip()[:160]
     vin = str(data.get("vin", "")).strip().upper() or None
+    plate_number = re.sub(r"\s+", " ", str(data.get("plate_number", "")).strip().upper())[:20] or None
     mileage_text = str(data.get("mileage_km", "")).strip()
     status = str(data.get("status", "")).strip()[:80] or "не указан"
     try:
@@ -3290,7 +3310,7 @@ async def crm_update_vehicle(request: web.Request) -> web.Response:
         return crm_form_error("Автомобиль не сохранён", "VIN должен содержать 17 символов (латинские буквы и цифры).", f"/crm/client/{customer_id}/vehicle/{vehicle_id}/edit")
     async with pool.acquire() as c:
         async with c.transaction():
-            result = await c.execute("UPDATE vehicles SET make_model=$1,vin=$2,mileage_km=$3,status=$4,next_service_date=$5,updated_at=NOW() WHERE id=$6 AND customer_id=$7", make_model, vin, mileage, status, next_date, vehicle_id, customer_id)
+            result = await c.execute("UPDATE vehicles SET make_model=$1,plate_number=$2,vin=$3,mileage_km=$4,status=$5,next_service_date=$6,updated_at=NOW() WHERE id=$7 AND customer_id=$8", make_model, plate_number, vin, mileage, status, next_date, vehicle_id, customer_id)
             if result.endswith("0"):
                 raise web.HTTPNotFound()
             await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
