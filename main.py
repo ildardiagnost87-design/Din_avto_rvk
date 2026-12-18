@@ -13,6 +13,7 @@ import secrets
 import time
 import wave
 from datetime import datetime, date
+from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -2545,6 +2546,11 @@ def crm_e(value: Any) -> str:
     return html.escape("—" if value is None or value == "" else str(value), quote=True)
 
 
+def crm_input_value(value: Any) -> str:
+    """Escape a value for an editable input; unlike crm_e, None becomes an empty field."""
+    return html.escape("" if value is None else str(value), quote=True)
+
+
 def crm_km(value: Any) -> str:
     return crm_e(f"{value} км" if value is not None else "—")
 
@@ -2608,6 +2614,65 @@ def crm_session_valid(request: web.Request) -> bool:
         return hmac.compare_digest(signature, expected)
     except (ValueError, TypeError):
         return False
+
+
+def crm_csrf_token(request: web.Request) -> str:
+    """Session-bound CSRF token for every state-changing CRM form."""
+    session_cookie = request.cookies.get(CRM_COOKIE, "")
+    return crm_cookie_signature("csrf:" + session_cookie)
+
+
+def crm_csrf_field(request: web.Request) -> str:
+    return f'<input type="hidden" name="_csrf" value="{crm_e(crm_csrf_token(request))}">'
+
+
+def crm_csrf_valid(request: web.Request, data: Any) -> bool:
+    supplied = str(data.get("_csrf", ""))
+    expected = crm_csrf_token(request)
+    return bool(supplied) and hmac.compare_digest(supplied, expected)
+
+
+def crm_form_error(title: str, message: str, back_url: str, status: int = 400) -> web.Response:
+    content = (
+        f'<h1>{crm_e(title)}</h1><div class="notice">{crm_e(message)}</div>'
+        f'<a class="btn btn-light" href="{crm_e(back_url)}">Вернуться назад</a>'
+    )
+    return crm_html_response(crm_layout(title, content), status=status)
+
+
+def crm_date_input(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    text = str(value).strip()
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        return ""
+
+
+def crm_parse_optional_date(value: Any) -> date | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise ValueError("Выберите корректную дату в календаре.")
+
+
+def crm_parse_optional_amount(value: Any) -> Decimal | None:
+    text = str(value or "").strip().replace("₽", "").replace(" ", "").replace(",", ".")
+    if not text:
+        return None
+    try:
+        amount = Decimal(text).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        raise ValueError("Укажите корректную стоимость, например 4500 или 4500,50.")
+    if not amount.is_finite() or amount < 0 or amount > Decimal("9999999999.99"):
+        raise ValueError("Стоимость должна быть от 0 до 9 999 999 999,99 ₽.")
+    return amount
 
 
 def crm_layout(title: str, content: str, active: str = "") -> str:
@@ -2778,30 +2843,239 @@ async def crm_client_card(request: web.Request) -> web.Response:
         leads_rows = await c.fetch("SELECT id,platform,details,complaint,service_name,request_type,status,appointment_date,requested_appointment,created_at FROM leads WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 50", customer_id)
         work_rows = await c.fetch("SELECT w.id,w.work_description,w.amount,w.status,w.next_service_date,w.created_at,v.make_model FROM work_orders w LEFT JOIN vehicles v ON v.id=w.vehicle_id WHERE w.customer_id=$1 ORDER BY w.created_at DESC LIMIT 100", customer_id)
     vehicle_html = "".join(
-        f'<tr><td>{crm_e(v["make_model"])}</td><td>{crm_e(v["vin"])}</td><td>{crm_e(str(v["mileage_km"]) + " км" if v["mileage_km"] is not None else "—")}</td>'
-        f'<td>{crm_e(v["status"])}</td><td>{crm_date(v["next_service_date"])}</td></tr>' for v in vehicles)
+        f'<tr><td>{crm_e(v["make_model"])}</td><td>{crm_e(v["vin"])}</td><td>{crm_km(v["mileage_km"])}</td>'
+        f'<td>{crm_e(v["status"])}</td><td>{crm_date(v["next_service_date"])}</td>'
+        f'<td><a class="btn btn-light" href="/crm/client/{customer_id}/vehicle/{v["id"]}/edit">Изменить</a></td></tr>' for v in vehicles)
     if not vehicle_html:
-        vehicle_html = '<tr><td colspan="5" class="empty">Автомобили пока не сохранены.</td></tr>'
+        vehicle_html = '<tr><td colspan="6" class="empty">Автомобили пока не сохранены.</td></tr>'
     work_html = "".join(
         f'<tr><td>{crm_datetime(w["created_at"])}</td><td>{crm_e(w["make_model"])}</td><td>{crm_e(w["work_description"])}</td>'
-        f'<td>{crm_money(w["amount"])}</td><td>{crm_e(w["status"])}</td><td>{crm_date(w["next_service_date"])}</td></tr>' for w in work_rows)
+        f'<td>{crm_money(w["amount"])}</td><td>{crm_e(w["status"])}</td><td>{crm_date(w["next_service_date"])}</td>'
+        f'<td><a class="btn btn-light" href="/crm/work/{w["id"]}/edit">Изменить</a></td></tr>' for w in work_rows)
     if not work_html:
-        work_html = '<tr><td colspan="6" class="empty">Выполненные работы пока не внесены.</td></tr>'
+        work_html = '<tr><td colspan="7" class="empty">Выполненные работы пока не внесены.</td></tr>'
     lead_html = "".join(
         f'<tr><td>#{l["id"]}</td><td>{crm_datetime(l["created_at"])}</td><td>{crm_e(l["platform"])}</td>'
         f'<td>{crm_e(l["service_name"] or l["complaint"] or l["details"][:280])}</td><td>{crm_e(l["status"])}</td>'
-        f'<td>{crm_e(l["appointment_date"] or l["requested_appointment"])}</td></tr>' for l in leads_rows)
+        f'<td>{crm_e(l["appointment_date"] or l["requested_appointment"])}</td>'
+        f'<td><a class="btn btn-light" href="/crm/lead/{l["id"]}/edit">Изменить</a></td></tr>' for l in leads_rows)
     if not lead_html:
-        lead_html = '<tr><td colspan="6" class="empty">Обращений пока нет.</td></tr>'
+        lead_html = '<tr><td colspan="7" class="empty">Обращений пока нет.</td></tr>'
     channels_text = " · ".join(f'{crm_e(ch["platform"])}: {crm_e("@" + ch["username"] if ch["username"] else ch["platform_user_id"])}' for ch in channels) or "не указаны"
     vehicle_options = '<option value="">Автомобиль не выбран</option>' + "".join(f'<option value="{v["id"]}">{crm_e(v["make_model"] or "Автомобиль без названия")} (ID {v["id"]})</option>' for v in vehicles)
-    content = f'''<div class="toolbar"><div><h1>{crm_e(customer["name"] or "Клиент")} <span class="muted">#{customer_id}</span></h1><div class="muted">Создан: {crm_datetime(customer["created_at"])} · Обновлён: {crm_datetime(customer["updated_at"])}</div></div><a class="btn btn-light" href="/crm/clients">← К списку клиентов</a></div>
+    notice = '<div class="notice">Изменения сохранены.</div>' if request.query.get("saved") == "1" else ""
+    customer_edit = f'''<section class="card section"><h2>Редактировать данные клиента</h2>
+    <form method="post" action="/crm/client/{customer_id}/update">{crm_csrf_field(request)}
+    <div class="form-grid"><label>Имя владельца<input name="name" maxlength="120" value="{crm_input_value(customer["name"])}" required></label>
+    <label>Телефон<input name="phone" maxlength="32" value="{crm_input_value(customer["phone"])}" required></label></div>
+    <div class="form-actions"><button type="submit">Сохранить данные клиента</button></div></form></section>'''
+    content = f'''{notice}<div class="toolbar"><div><h1>{crm_e(customer["name"] or "Клиент")} <span class="muted">#{customer_id}</span></h1><div class="muted">Создан: {crm_datetime(customer["created_at"])} · Обновлён: {crm_datetime(customer["updated_at"])}</div></div><a class="btn btn-light" href="/crm/clients">← К списку клиентов</a></div>
     <section class="grid"><div class="card"><div class="muted">Телефон</div><div style="font-size:21px;font-weight:700">{crm_e(customer["phone"])}</div></div><div class="card"><div class="muted">Каналы связи</div><div>{channels_text}</div></div><div class="card"><div class="muted">Автомобилей</div><div class="stat">{len(vehicles)}</div></div><div class="card"><div class="muted">Обращений</div><div class="stat">{len(leads_rows)}</div></div></section>
-    <section class="card section"><h2>Автомобили</h2><div class="table-wrap"><table><thead><tr><th>Марка и модель</th><th>VIN</th><th>Пробег</th><th>Статус</th><th>Следующее ТО</th></tr></thead><tbody>{vehicle_html}</tbody></table></div></section>
-    <section class="card section"><h2>Добавить выполненную работу</h2><form method="post" action="/crm/client/{customer_id}/work"><div class="form-grid"><label>Автомобиль<select name="vehicle_id">{vehicle_options}</select></label><label>Выполненная работа<input name="work_description" maxlength="1000" required placeholder="Например, замена масла"></label><label>Стоимость, ₽<input name="amount" inputmode="decimal" placeholder="Например, 4500"></label><label>Статус<select name="status"><option>выполнено</option><option>в работе</option><option>ожидает</option><option>отменено</option></select></label><label>Следующее ТО<input name="next_service_date" type="date"></label></div><div class="form-actions"><button type="submit">Сохранить работу</button><span class="muted">Запись попадёт в историю клиента.</span></div></form></section>
-    <section class="card section"><h2>История выполненных работ</h2><div class="table-wrap"><table><thead><tr><th>Дата</th><th>Автомобиль</th><th>Работа</th><th>Стоимость</th><th>Статус</th><th>Следующее ТО</th></tr></thead><tbody>{work_html}</tbody></table></div></section>
-    <section class="card section"><h2>История обращений и заявок</h2><div class="table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Канал</th><th>Жалоба / услуга</th><th>Статус</th><th>Дата записи</th></tr></thead><tbody>{lead_html}</tbody></table></div></section>'''
+    {customer_edit}
+    <section class="card section"><h2>Автомобили</h2><div class="table-wrap"><table><thead><tr><th>Марка и модель</th><th>VIN</th><th>Пробег</th><th>Статус</th><th>Следующее ТО</th><th>Действие</th></tr></thead><tbody>{vehicle_html}</tbody></table></div></section>
+    <section class="card section"><h2>Добавить выполненную работу</h2><form method="post" action="/crm/client/{customer_id}/work">{crm_csrf_field(request)}<div class="form-grid"><label>Автомобиль<select name="vehicle_id">{vehicle_options}</select></label><label>Выполненная работа<input name="work_description" maxlength="1000" required placeholder="Например, замена масла"></label><label>Стоимость, ₽<input name="amount" inputmode="decimal" placeholder="Например, 4500"></label><label>Статус<select name="status"><option>выполнено</option><option>в работе</option><option>ожидает</option><option>отменено</option></select></label><label>Следующее ТО<input name="next_service_date" type="date"></label></div><div class="form-actions"><button type="submit">Сохранить работу</button><span class="muted">Запись попадёт в историю клиента.</span></div></form></section>
+    <section class="card section"><h2>История выполненных работ</h2><div class="table-wrap"><table><thead><tr><th>Дата</th><th>Автомобиль</th><th>Работа</th><th>Стоимость</th><th>Статус</th><th>Следующее ТО</th><th>Действие</th></tr></thead><tbody>{work_html}</tbody></table></div></section>
+    <section class="card section"><h2>История обращений и заявок</h2><div class="table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Канал</th><th>Жалоба / услуга</th><th>Статус</th><th>Дата записи</th><th>Действие</th></tr></thead><tbody>{lead_html}</tbody></table></div></section>'''
     return crm_html_response(crm_layout(f"Клиент {customer_id}", content, "clients"))
+
+
+async def crm_update_customer(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    customer_id = int(request.match_info["customer_id"])
+    data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
+    name = str(data.get("name", "")).strip()[:120]
+    raw_phone = str(data.get("phone", "")).strip()
+    normalized_phone = phone_from(raw_phone)
+    if not name:
+        return crm_form_error("Данные клиента не сохранены", "Укажите имя владельца.", f"/crm/client/{customer_id}")
+    if not normalized_phone:
+        return crm_form_error("Данные клиента не сохранены", "Укажите корректный российский номер телефона, например +7 937 333-33-33.", f"/crm/client/{customer_id}")
+    async with pool.acquire() as c:
+        exists = await c.fetchval("SELECT EXISTS(SELECT 1 FROM customers WHERE id=$1)", customer_id)
+        if not exists:
+            raise web.HTTPNotFound()
+        try:
+            await c.execute("UPDATE customers SET name=$1,phone=$2,phone_normalized=$2,updated_at=NOW() WHERE id=$3", name, normalized_phone, customer_id)
+        except asyncpg.UniqueViolationError:
+            return crm_form_error("Номер уже используется", "Этот номер телефона уже привязан к другой карточке клиента. Проверьте номер.", f"/crm/client/{customer_id}", 409)
+    raise web.HTTPSeeOther(f"/crm/client/{customer_id}?saved=1")
+
+
+async def crm_vehicle_edit(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    customer_id = int(request.match_info["customer_id"])
+    vehicle_id = int(request.match_info["vehicle_id"])
+    async with pool.acquire() as c:
+        vehicle = await c.fetchrow("SELECT id,make_model,vin,mileage_km,status,next_service_date FROM vehicles WHERE id=$1 AND customer_id=$2", vehicle_id, customer_id)
+    if not vehicle:
+        raise web.HTTPNotFound()
+    content = f'''<div class="toolbar"><h1>Редактирование автомобиля #{vehicle_id}</h1><a class="btn btn-light" href="/crm/client/{customer_id}">← Карточка клиента</a></div>
+    <section class="card"><form method="post" action="/crm/client/{customer_id}/vehicle/{vehicle_id}/update">{crm_csrf_field(request)}
+    <div class="form-grid"><label>Марка и модель<input name="make_model" maxlength="160" value="{crm_input_value(vehicle["make_model"])}" required></label>
+    <label>VIN<input name="vin" maxlength="17" value="{crm_input_value(vehicle["vin"])}" placeholder="17 символов"></label>
+    <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" value="{crm_input_value(vehicle["mileage_km"])}"></label>
+    <label>Статус автомобиля<input name="status" maxlength="80" value="{crm_input_value(vehicle["status"])}" placeholder="Например, готов к выдаче"></label>
+    <label>Следующее ТО<input name="next_service_date" type="date" value="{crm_date_input(vehicle["next_service_date"])}"></label></div>
+    <div class="form-actions"><button type="submit">Сохранить изменения</button><a class="btn btn-light" href="/crm/client/{customer_id}">Отмена</a></div></form></section>'''
+    return crm_html_response(crm_layout(f"Автомобиль {vehicle_id}", content, "clients"))
+
+
+async def crm_update_vehicle(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    customer_id = int(request.match_info["customer_id"])
+    vehicle_id = int(request.match_info["vehicle_id"])
+    data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
+    make_model = str(data.get("make_model", "")).strip()[:160]
+    vin = str(data.get("vin", "")).strip().upper() or None
+    mileage_text = str(data.get("mileage_km", "")).strip()
+    status = str(data.get("status", "")).strip()[:80] or "не указан"
+    try:
+        mileage = int(mileage_text) if mileage_text else None
+        if mileage is not None and not 0 <= mileage <= 2_000_000:
+            raise ValueError
+        next_date = crm_parse_optional_date(data.get("next_service_date"))
+    except ValueError as exc:
+        return crm_form_error("Автомобиль не сохранён", str(exc) or "Некорректный пробег или дата.", f"/crm/client/{customer_id}/vehicle/{vehicle_id}/edit")
+    if not make_model:
+        return crm_form_error("Автомобиль не сохранён", "Укажите марку и модель.", f"/crm/client/{customer_id}/vehicle/{vehicle_id}/edit")
+    if vin and not re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", vin):
+        return crm_form_error("Автомобиль не сохранён", "VIN должен содержать 17 символов (латинские буквы и цифры).", f"/crm/client/{customer_id}/vehicle/{vehicle_id}/edit")
+    async with pool.acquire() as c:
+        async with c.transaction():
+            result = await c.execute("UPDATE vehicles SET make_model=$1,vin=$2,mileage_km=$3,status=$4,next_service_date=$5,updated_at=NOW() WHERE id=$6 AND customer_id=$7", make_model, vin, mileage, status, next_date, vehicle_id, customer_id)
+            if result.endswith("0"):
+                raise web.HTTPNotFound()
+            await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
+    raise web.HTTPSeeOther(f"/crm/client/{customer_id}?saved=1")
+
+
+async def crm_lead_edit(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    lead_id = int(request.match_info["lead_id"])
+    async with pool.acquire() as c:
+        lead = await c.fetchrow("SELECT l.*,c.name,c.phone,c.id customer_id FROM leads l JOIN customers c ON c.id=l.customer_id WHERE l.id=$1", lead_id)
+    if not lead:
+        raise web.HTTPNotFound()
+    status_options = ["new", "incomplete", "confirmed", "cancelled"]
+    if lead["status"] not in status_options:
+        status_options.append(lead["status"])
+    options = "".join(f'<option value="{crm_e(x)}"{" selected" if x == lead["status"] else ""}>{crm_e(x)}</option>' for x in status_options)
+    content = f'''<div class="toolbar"><div><h1>Заявка #{lead_id}</h1><div class="muted">Клиент: <a href="/crm/client/{lead["customer_id"]}">{crm_e(lead["name"])}</a> · {crm_e(lead["phone"])} · Канал: {crm_e(lead["platform"])}</div></div><a class="btn btn-light" href="/crm/client/{lead["customer_id"]}">← Карточка клиента</a></div>
+    <section class="card"><form method="post" action="/crm/lead/{lead_id}/update">{crm_csrf_field(request)}
+    <div class="form-grid"><label>Услуга<input name="service_name" maxlength="180" value="{crm_input_value(lead["service_name"])}"></label>
+    <label>Тип обращения<input name="request_type" maxlength="80" value="{crm_input_value(lead["request_type"])}"></label>
+    <label>Статус заявки<select name="status">{options}</select></label>
+    <label>Дата подтверждённой записи<input name="appointment_date" maxlength="80" value="{crm_input_value(lead["appointment_date"])}" placeholder="Например, 2026-12-25"></label>
+    <label>Пожелание по времени<input name="requested_appointment" maxlength="160" value="{crm_input_value(lead["requested_appointment"])}"></label></div>
+    <label>Жалоба клиента<textarea name="complaint" rows="4" maxlength="8000">{crm_input_value(lead["complaint"])}</textarea></label>
+    <label>Полный текст обращения<textarea name="details" rows="7" maxlength="8000" required>{crm_input_value(lead["details"])}</textarea></label>
+    <div class="form-actions"><button type="submit">Сохранить заявку</button><a class="btn btn-light" href="/crm/client/{lead["customer_id"]}">Отмена</a></div></form></section>'''
+    return crm_html_response(crm_layout(f"Заявка {lead_id}", content, "leads"))
+
+
+async def crm_update_lead(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    lead_id = int(request.match_info["lead_id"])
+    data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
+    service_name = str(data.get("service_name", "")).strip()[:180] or None
+    request_type = str(data.get("request_type", "")).strip()[:80] or None
+    status = str(data.get("status", "new")).strip()
+    allowed_statuses = {"new", "incomplete", "confirmed", "cancelled"}
+    details = str(data.get("details", "")).strip()[:8000]
+    complaint = str(data.get("complaint", "")).strip()[:8000] or None
+    appointment_date = str(data.get("appointment_date", "")).strip()[:80] or None
+    requested_appointment = str(data.get("requested_appointment", "")).strip()[:160] or None
+    if not details:
+        return crm_form_error("Заявка не сохранена", "Полный текст обращения не может быть пустым.", f"/crm/lead/{lead_id}/edit")
+    async with pool.acquire() as c:
+        async with c.transaction():
+            lead = await c.fetchrow("SELECT customer_id,status FROM leads WHERE id=$1", lead_id)
+            if not lead:
+                raise web.HTTPNotFound()
+            if status not in allowed_statuses and status != lead["status"]:
+                return crm_form_error("Заявка не сохранена", "Выбран неизвестный статус заявки.", f"/crm/lead/{lead_id}/edit")
+            await c.execute("UPDATE leads SET details=$1,complaint=$2,service_name=$3,request_type=$4,status=$5,appointment_date=$6,requested_appointment=$7,confirmed_at=CASE WHEN $5='confirmed' THEN COALESCE(confirmed_at,NOW()) ELSE NULL END WHERE id=$8", details, complaint, service_name, request_type, status, appointment_date, requested_appointment, lead_id)
+            await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", lead["customer_id"])
+    raise web.HTTPSeeOther(f"/crm/client/{lead['customer_id']}?saved=1")
+
+
+async def crm_work_edit(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    work_id = int(request.match_info["work_id"])
+    async with pool.acquire() as c:
+        work = await c.fetchrow("SELECT w.*,c.name FROM work_orders w JOIN customers c ON c.id=w.customer_id WHERE w.id=$1", work_id)
+        if not work:
+            raise web.HTTPNotFound()
+        vehicles = await c.fetch("SELECT id,make_model FROM vehicles WHERE customer_id=$1 ORDER BY id DESC", work["customer_id"])
+    options = '<option value="">Без привязки к автомобилю</option>' + "".join(
+        f'<option value="{v["id"]}"{" selected" if v["id"] == work["vehicle_id"] else ""}>{crm_e(v["make_model"] or "Автомобиль без названия")} (ID {v["id"]})</option>' for v in vehicles)
+    content = f'''<div class="toolbar"><div><h1>Редактирование работы #{work_id}</h1><div class="muted">Клиент: <a href="/crm/client/{work["customer_id"]}">{crm_e(work["name"])}</a></div></div><a class="btn btn-light" href="/crm/client/{work["customer_id"]}">← Карточка клиента</a></div>
+    <section class="card"><form method="post" action="/crm/work/{work_id}/update">{crm_csrf_field(request)}
+    <div class="form-grid"><label>Автомобиль<select name="vehicle_id">{options}</select></label>
+    <label>Стоимость, ₽<input name="amount" inputmode="decimal" value="{crm_input_value(work["amount"])}"></label>
+    <label>Статус<input name="status" maxlength="80" value="{crm_input_value(work["status"])}" required></label>
+    <label>Следующее ТО<input name="next_service_date" type="date" value="{crm_date_input(work["next_service_date"])}"></label></div>
+    <label>Выполненная работа<textarea name="work_description" rows="5" maxlength="1000" required>{crm_input_value(work["work_description"])}</textarea></label>
+    <div class="form-actions"><button type="submit">Сохранить изменения</button><a class="btn btn-light" href="/crm/client/{work["customer_id"]}">Отмена</a></div></form></section>'''
+    return crm_html_response(crm_layout(f"Работа {work_id}", content, "clients"))
+
+
+async def crm_update_work(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    work_id = int(request.match_info["work_id"])
+    data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
+    description = str(data.get("work_description", "")).strip()[:1000]
+    status = str(data.get("status", "")).strip()[:80]
+    vehicle_text = str(data.get("vehicle_id", "")).strip()
+    try:
+        amount = crm_parse_optional_amount(data.get("amount"))
+        next_date = crm_parse_optional_date(data.get("next_service_date"))
+    except ValueError as exc:
+        return crm_form_error("Работа не сохранена", str(exc), f"/crm/work/{work_id}/edit")
+    if not description or not status:
+        return crm_form_error("Работа не сохранена", "Заполните описание работы и статус.", f"/crm/work/{work_id}/edit")
+    async with pool.acquire() as c:
+        async with c.transaction():
+            work = await c.fetchrow("SELECT customer_id FROM work_orders WHERE id=$1", work_id)
+            if not work:
+                raise web.HTTPNotFound()
+            customer_id = work["customer_id"]
+            vehicle_id = None
+            if vehicle_text:
+                try:
+                    requested_vehicle_id = int(vehicle_text)
+                except ValueError:
+                    return crm_form_error("Работа не сохранена", "Некорректный выбор автомобиля.", f"/crm/work/{work_id}/edit")
+                vehicle_id = await c.fetchval("SELECT id FROM vehicles WHERE id=$1 AND customer_id=$2", requested_vehicle_id, customer_id)
+                if not vehicle_id:
+                    return crm_form_error("Работа не сохранена", "Выбранный автомобиль не принадлежит этому клиенту.", f"/crm/work/{work_id}/edit")
+            await c.execute("UPDATE work_orders SET vehicle_id=$1,work_description=$2,amount=$3,status=$4,next_service_date=$5 WHERE id=$6", vehicle_id, description, amount, status, next_date, work_id)
+            if vehicle_id:
+                await c.execute("UPDATE vehicles SET status=$1,next_service_date=$2,updated_at=NOW() WHERE id=$3", status, next_date, vehicle_id)
+            await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
+    raise web.HTTPSeeOther(f"/crm/client/{customer_id}?saved=1")
 
 
 async def crm_add_work(request: web.Request) -> web.Response:
@@ -2810,18 +3084,15 @@ async def crm_add_work(request: web.Request) -> web.Response:
         return denied
     customer_id = int(request.match_info["customer_id"])
     data = await request.post()
+    if not crm_csrf_valid(request, data):
+        raise web.HTTPForbidden(text="Проверка формы не пройдена. Обновите страницу и повторите.")
     description = str(data.get("work_description", "")).strip()[:1000]
     if not description:
         raise web.HTTPBadRequest(text="Не указано описание работы")
-    amount_text = str(data.get("amount", "")).strip().replace(" ", "").replace(",", ".")
-    amount = None
-    if amount_text:
-        try:
-            amount = round(float(amount_text), 2)
-            if amount < 0 or amount > 9999999999:
-                raise ValueError
-        except ValueError:
-            raise web.HTTPBadRequest(text="Некорректная стоимость")
+    try:
+        amount = crm_parse_optional_amount(data.get("amount"))
+    except ValueError as exc:
+        return crm_form_error("Работа не сохранена", str(exc), f"/crm/client/{customer_id}")
     status = str(data.get("status", "выполнено")).strip()[:80] or "выполнено"
     next_date_text = str(data.get("next_service_date", "")).strip()
     next_date = None
@@ -2865,10 +3136,11 @@ async def crm_leads(request: web.Request) -> web.Response:
         f'<tr><td>#{r["id"]}</td><td>{crm_datetime(r["created_at"])}</td><td><a href="/crm/client/{r["customer_id"]}">{crm_e(r["name"])}</a><br>{crm_e(r["phone"])}</td>'
         f'<td>{crm_e(r["platform"])}</td><td>{crm_e(r["service_name"] or r["complaint"] or r["details"][:300])}</td>'
         f'<td><span class="pill {"green" if r["status"] == "confirmed" else "amber" if r["status"] in ("new", "incomplete") else ""}">{crm_e(r["status"])}</span></td>'
-        f'<td>{crm_e(r["appointment_date"] or r["requested_appointment"])}</td></tr>' for r in rows)
+        f'<td>{crm_e(r["appointment_date"] or r["requested_appointment"])}</td>'
+        f'<td><a class="btn btn-light" href="/crm/lead/{r["id"]}/edit">Изменить</a></td></tr>' for r in rows)
     if not rows_html:
-        rows_html = '<tr><td colspan="7" class="empty">Заявок пока нет.</td></tr>'
-    content = f'''<h1>Заявки</h1><p class="muted">Последние 300 обращений из Telegram, MAX и подключённых каналов.</p><div class="card table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Клиент</th><th>Канал</th><th>Обращение</th><th>Статус</th><th>Время</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
+        rows_html = '<tr><td colspan="8" class="empty">Заявок пока нет.</td></tr>'
+    content = f'''<h1>Заявки</h1><p class="muted">Последние 300 обращений из Telegram, MAX и подключённых каналов.</p><div class="card table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Клиент</th><th>Канал</th><th>Обращение</th><th>Статус</th><th>Время</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
     return crm_html_response(crm_layout("Заявки", content, "leads"))
 
 
@@ -2883,10 +3155,11 @@ async def crm_maintenance(request: web.Request) -> web.Response:
     rows_html = "".join(
         f'<tr><td><a href="/crm/client/{r["customer_id"]}">{crm_e(r["name"])}</a></td><td>{crm_e(r["phone"])}</td>'
         f'<td>{crm_e(r["make_model"])}</td><td>{crm_e(str(r["mileage_km"]) + " км" if r["mileage_km"] is not None else "—")}</td>'
-        f'<td>{crm_date(r["next_service_date"])}</td><td>{crm_e(r["status"])}</td></tr>' for r in rows)
+        f'<td>{crm_date(r["next_service_date"])}</td><td>{crm_e(r["status"])}</td>'
+        f'<td><a class="btn btn-light" href="/crm/client/{r["customer_id"]}/vehicle/{r["id"]}/edit">Изменить</a></td></tr>' for r in rows)
     if not rows_html:
-        rows_html = '<tr><td colspan="6" class="empty">Даты следующего ТО пока не указаны.</td></tr>'
-    content = f'''<h1>Следующее ТО</h1><p class="muted">Список автомобилей с сохранённой датой следующего обслуживания. Ближайшие даты расположены первыми.</p><div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Дата ТО</th><th>Статус</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
+        rows_html = '<tr><td colspan="7" class="empty">Даты следующего ТО пока не указаны.</td></tr>'
+    content = f'''<h1>Следующее ТО</h1><p class="muted">Список автомобилей с сохранённой датой следующего обслуживания. Ближайшие даты расположены первыми.</p><div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Дата ТО</th><th>Статус</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
     return crm_html_response(crm_layout("Следующее ТО", content, "maintenance"))
 
 # ======================= END WEB CRM PANEL =======================
@@ -2953,7 +3226,14 @@ def create_app():
     app.router.add_get("/crm/logout", crm_logout)
     app.router.add_get("/crm/clients", crm_clients)
     app.router.add_get("/crm/client/{customer_id:[0-9]+}", crm_client_card)
+    app.router.add_post("/crm/client/{customer_id:[0-9]+}/update", crm_update_customer)
+    app.router.add_get("/crm/client/{customer_id:[0-9]+}/vehicle/{vehicle_id:[0-9]+}/edit", crm_vehicle_edit)
+    app.router.add_post("/crm/client/{customer_id:[0-9]+}/vehicle/{vehicle_id:[0-9]+}/update", crm_update_vehicle)
     app.router.add_post("/crm/client/{customer_id:[0-9]+}/work", crm_add_work)
+    app.router.add_get("/crm/lead/{lead_id:[0-9]+}/edit", crm_lead_edit)
+    app.router.add_post("/crm/lead/{lead_id:[0-9]+}/update", crm_update_lead)
+    app.router.add_get("/crm/work/{work_id:[0-9]+}/edit", crm_work_edit)
+    app.router.add_post("/crm/work/{work_id:[0-9]+}/update", crm_update_work)
     app.router.add_get("/crm/leads", crm_leads)
     app.router.add_get("/crm/maintenance", crm_maintenance)
     app.router.add_get("/health", health)
