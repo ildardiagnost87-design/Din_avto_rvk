@@ -2705,6 +2705,7 @@ def crm_layout(title: str, content: str, active: str = "") -> str:
     nav_items = [
         ("/crm", "Обзор", "home"),
         ("/crm/clients", "Клиенты", "clients"),
+        ("/crm/booking", "➕ Новая запись", "booking"),
         ("/crm/leads", "Заявки", "leads"),
         ("/crm/maintenance", "Следующее ТО", "maintenance"),
     ]
@@ -2729,7 +2730,7 @@ a{{color:var(--accent2);text-decoration:none}}a:hover{{text-decoration:underline
 input,select,textarea{{font:inherit;padding:10px 11px;border:1px solid #cfd8df;border-radius:8px;background:#fff;color:var(--ink);max-width:100%}}
 input:focus,select:focus,textarea:focus{{outline:2px solid #b9d5e5;border-color:#6c9db8}}
 button,.btn{{display:inline-block;border:0;border-radius:8px;background:var(--accent);color:#fff;padding:10px 15px;font:inherit;cursor:pointer}}
-button:hover,.btn:hover{{background:var(--accent2);text-decoration:none}}.btn-light{{background:#eaf0f4;color:var(--ink)}}.btn-light:hover{{background:#dce6ed}}.btn-danger{{background:#a52b2b;color:#fff}}.btn-danger:hover{{background:#842020}}.inline-form{{display:inline-block;margin:0 0 0 5px}}
+button:hover,.btn:hover{{background:var(--accent2);text-decoration:none}}.btn-light{{background:#eaf0f4;color:var(--ink)}}.btn-light:hover{{background:#dce6ed}}.btn-danger{{background:#a52b2b;color:#fff}}.btn-danger:hover{{background:#842020}}.btn-booking{{background:#16734a;color:#fff;font-weight:700}}.btn-booking:hover{{background:#105d3b}}.inline-form{{display:inline-block;margin:0 0 0 5px}}
 .search{{display:flex;gap:8px;flex:1;min-width:250px}}.search input{{flex:1;min-width:150px}}
 table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{padding:11px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}}th{{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:#f8fafb}}
 .table-wrap{{overflow-x:auto}}.pill{{display:inline-block;border-radius:20px;padding:3px 9px;font-size:12px;background:#edf1f4}}.pill.green{{background:var(--green)}}.pill.amber{{background:var(--amber)}}.pill.red{{background:var(--red)}}
@@ -2845,12 +2846,12 @@ async def crm_clients(request: web.Request) -> web.Response:
         f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["make_model"])}</td>'
         f'<td>{crm_km(r["mileage_km"])}</td>'
         f'<td>{crm_e(r["status"])}</td><td>{crm_date(r["next_service_date"])}</td><td>{crm_datetime(r["updated_at"])}</td>'
-        f'<td><a class="btn" href="/crm/client/{r["id"]}/booking">Записать</a>'
+        f'<td><a class="btn btn-booking" href="/crm/client/{r["id"]}/booking">📅 Записать клиента</a>'
         f'{crm_delete_form(request, f"/crm/client/{r["id"]}/delete", "Удалить карточку клиента вместе с автомобилями, заявками и историей работ? Это действие нельзя отменить.")}</td></tr>' for r in rows)
     if not rows:
         rows_html = '<tr><td colspan="8" class="empty">Клиенты не найдены.</td></tr>'
     deleted_notice = '<div class="notice">Карточка клиента и связанные записи удалены.</div>' if request.query.get("deleted") == "1" else ""
-    content = f'''{deleted_notice}<h1>Клиенты</h1><div class="toolbar"><form class="search" method="get" action="/crm/clients"><input name="q" value="{crm_e(q if q else "")}" placeholder="Имя, телефон или автомобиль"><button>Поиск</button></form><span class="muted">Показано: {len(rows)} (максимум 200)</span></div>
+    content = f'''{deleted_notice}<div class="toolbar"><h1>Клиенты</h1><a class="btn btn-booking" href="/crm/booking">➕ Прямая запись клиента</a></div><div class="toolbar"><form class="search" method="get" action="/crm/clients"><input name="q" value="{crm_e(q if q else "")}" placeholder="Имя, телефон или автомобиль"><button>Поиск</button></form><span class="muted">Показано: {len(rows)} (максимум 200)</span></div>
     <div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Статус авто</th><th>Следующее ТО</th><th>Обновлён</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
     return crm_html_response(crm_layout("Клиенты", content, "clients"))
 
@@ -2913,7 +2914,7 @@ async def crm_client_card(request: web.Request) -> web.Response:
     <label>Телефон<input name="phone" maxlength="32" value="{crm_input_value(customer["phone"])}" required></label></div>
     <div class="form-actions"><button type="submit">Сохранить данные клиента</button></div></form></section>'''
     customer_delete = crm_delete_form(request, f"/crm/client/{customer_id}/delete", "ВНИМАНИЕ! Удалить клиента вместе со всеми его автомобилями, заявками, выполненными работами и каналами связи? Это действие нельзя отменить.", "Удалить клиента и все его данные")
-    content = f'''{notice}<div class="toolbar"><div><h1>{crm_e(customer["name"] or "Клиент")} <span class="muted">#{customer_id}</span></h1><div class="muted">Создан: {crm_datetime(customer["created_at"])} · Обновлён: {crm_datetime(customer["updated_at"])}</div></div><div class="form-actions"><a class="btn" href="/crm/client/{customer_id}/booking">📅 Записать клиента</a><a class="btn btn-light" href="/crm/clients">← К списку клиентов</a>{customer_delete}</div></div>
+    content = f'''{notice}<div class="toolbar"><div><h1>{crm_e(customer["name"] or "Клиент")} <span class="muted">#{customer_id}</span></h1><div class="muted">Создан: {crm_datetime(customer["created_at"])} · Обновлён: {crm_datetime(customer["updated_at"])}</div></div><div class="form-actions"><a class="btn btn-booking" href="/crm/client/{customer_id}/booking">📅 Записать клиента</a><a class="btn btn-light" href="/crm/clients">← К списку клиентов</a>{customer_delete}</div></div>
     <section class="grid"><div class="card"><div class="muted">Телефон</div><div style="font-size:21px;font-weight:700">{crm_e(customer["phone"])}</div></div><div class="card"><div class="muted">Каналы связи</div><div>{channels_text}</div></div><div class="card"><div class="muted">Автомобилей</div><div class="stat">{len(vehicles)}</div></div><div class="card"><div class="muted">Обращений</div><div class="stat">{len(leads_rows)}</div></div></section>
     {customer_edit}
     <section class="card section"><h2>Автомобили</h2><div class="table-wrap"><table><thead><tr><th>Марка и модель</th><th>VIN</th><th>Пробег</th><th>Статус</th><th>Следующее ТО</th><th>Действие</th></tr></thead><tbody>{vehicle_html}</tbody></table></div></section>
@@ -2921,6 +2922,33 @@ async def crm_client_card(request: web.Request) -> web.Response:
     <section class="card section"><h2>История выполненных работ</h2><div class="table-wrap"><table><thead><tr><th>Дата</th><th>Автомобиль</th><th>Работа</th><th>Стоимость</th><th>Статус</th><th>Следующее ТО</th><th>Действие</th></tr></thead><tbody>{work_html}</tbody></table></div></section>
     <section class="card section"><h2>История обращений и записей</h2><div class="table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Канал</th><th>Жалоба / услуга</th><th>Автомобиль</th><th>Статус</th><th>Дата записи</th><th>Действие</th></tr></thead><tbody>{lead_html}</tbody></table></div></section>'''
     return crm_html_response(crm_layout(f"Клиент {customer_id}", content, "clients"))
+
+
+
+async def crm_booking_start(request: web.Request) -> web.Response:
+    # Global entry point: choose a customer, then open the existing booking form.
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    q = (request.query.get("q") or "").strip()[:100]
+    pattern = f"%{q}%"
+    async with pool.acquire() as c:
+        rows = await c.fetch(
+            "SELECT c.id,c.name,c.phone,(SELECT v.make_model FROM vehicles v WHERE v.customer_id=c.id ORDER BY v.id DESC LIMIT 1) AS make_model FROM customers c WHERE ($1='' OR COALESCE(c.name,'') ILIKE $2 OR COALESCE(c.phone,'') ILIKE $2 OR EXISTS (SELECT 1 FROM vehicles v WHERE v.customer_id=c.id AND COALESCE(v.make_model,'') ILIKE $2)) ORDER BY c.updated_at DESC LIMIT 200",
+            q, pattern,
+        )
+    rows_html = "".join(
+        f'<tr><td><a href="/crm/client/{r["id"]}">{crm_e(r["name"] or "Клиент без имени")} · #{r["id"]}</a></td>'
+        f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["make_model"] or "—")}</td>'
+        f'<td><a class="btn btn-booking" href="/crm/client/{r["id"]}/booking">📅 Записать этого клиента</a></td></tr>'
+        for r in rows
+    )
+    if not rows:
+        rows_html = '<tr><td colspan="4" class="empty">Клиенты не найдены. Сначала добавьте клиента через бота или CRM.</td></tr>'
+    content = f'''<div class="toolbar"><div><h1>Новая запись клиента</h1><p class="muted">Найдите клиента, затем выберите автомобиль, дату, время и услугу.</p></div><a class="btn btn-light" href="/crm/clients">← К клиентам</a></div>
+    <div class="card"><form class="search" method="get" action="/crm/booking"><input name="q" value="{crm_e(q)}" placeholder="Поиск по имени, телефону или автомобилю"><button type="submit">Найти</button></form></div>
+    <div class="card table-wrap section"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Действие</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
+    return crm_html_response(crm_layout("Новая запись", content, "booking"))
 
 
 async def crm_booking_page(request: web.Request) -> web.Response:
@@ -3472,6 +3500,7 @@ def create_app():
     app.router.add_post("/crm/login", crm_login)
     app.router.add_get("/crm/logout", crm_logout)
     app.router.add_get("/crm/clients", crm_clients)
+    app.router.add_get("/crm/booking", crm_booking_start)
     app.router.add_get("/crm/client/{customer_id:[0-9]+}", crm_client_card)
     app.router.add_get("/crm/client/{customer_id:[0-9]+}/booking", crm_booking_page)
     app.router.add_post("/crm/client/{customer_id:[0-9]+}/booking", crm_create_booking)
