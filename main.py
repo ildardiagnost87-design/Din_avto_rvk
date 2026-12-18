@@ -2967,6 +2967,36 @@ async def crm_booking_start(request: web.Request) -> web.Response:
                ORDER BY c.updated_at DESC LIMIT 200""",
             q, pattern,
         )
+        known_vehicle_models = await c.fetch(
+            """SELECT DISTINCT BTRIM(make_model) AS make_model
+               FROM vehicles
+               WHERE make_model IS NOT NULL AND BTRIM(make_model) <> ''
+               ORDER BY BTRIM(make_model) LIMIT 300"""
+        )
+
+    # В выпадающем списке сначала показываем реальные модели из базы,
+    # а затем популярные марки как варианты для нового автомобиля.
+    vehicle_choices = []
+    seen_vehicle_choices = set()
+    for row in known_vehicle_models:
+        model = str(row["make_model"] or "").strip()
+        if model and model.casefold() not in seen_vehicle_choices:
+            vehicle_choices.append(model)
+            seen_vehicle_choices.add(model.casefold())
+    common_vehicle_makes = [
+        "Lada", "Toyota", "Kia", "Hyundai", "Renault", "Volkswagen",
+        "Nissan", "Chevrolet", "Ford", "Mazda", "Mitsubishi", "Honda",
+        "BMW", "Mercedes-Benz", "Audi", "Skoda", "Chery", "Haval",
+        "Geely", "ГАЗ", "УАЗ"
+    ]
+    for make in common_vehicle_makes:
+        if make.casefold() not in seen_vehicle_choices:
+            vehicle_choices.append(make)
+            seen_vehicle_choices.add(make.casefold())
+    vehicle_model_options = '<option value="">— Выберите автомобиль —</option>' + ''.join(
+        f'<option value="{crm_e(model)}">{crm_e(model)}</option>'
+        for model in vehicle_choices
+    ) + '<option value="__custom__">Другая марка / модель — указать вручную</option>'
 
     rows_html = "".join(
         f'<tr><td><a href="/crm/client/{r["id"]}">{crm_e(r["name"] or "Клиент без имени")} · #{r["id"]}</a></td>'
@@ -2988,7 +3018,8 @@ async def crm_booking_start(request: web.Request) -> web.Response:
         <div class="form-grid">
           <label>Имя владельца *<input name="name" maxlength="120" required placeholder="Например, Иван Петров"></label>
           <label>Телефон *<input name="phone" type="tel" maxlength="32" required placeholder="+7 937 123-45-67"></label>
-          <label>Марка и модель автомобиля<input name="make_model" maxlength="180" placeholder="Например, Lada Vesta"></label>
+          <label>Автомобиль (марка и модель)<select name="make_model_choice" id="make_model_choice">{vehicle_model_options}</select></label>
+          <label>Другая марка и модель<input name="make_model_custom" maxlength="180" placeholder="Заполняйте, если выбрали вариант «Другая марка / модель»"></label>
           <label>Государственный номер<input name="plate_number" maxlength="20" placeholder="Например, А123ВС 102"></label>
           <label>VIN (необязательно)<input name="vin" maxlength="17" placeholder="17 символов"></label>
           <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" placeholder="Например, 125000"></label>
@@ -3024,7 +3055,15 @@ async def crm_create_manual_booking(request: web.Request) -> web.Response:
     name = str(data.get("name", "")).strip()[:120]
     raw_phone = str(data.get("phone", "")).strip()[:32]
     phone = phone_from(raw_phone)
-    make_model = str(data.get("make_model", "")).strip()[:180] or None
+    make_model_choice = str(data.get("make_model_choice", "")).strip()[:180]
+    make_model_custom = str(data.get("make_model_custom", "")).strip()[:180]
+    if make_model_choice == "__custom__":
+        make_model = make_model_custom or None
+    elif make_model_choice:
+        make_model = make_model_choice
+    else:
+        # Backward compatibility with previously opened forms or older clients.
+        make_model = str(data.get("make_model", "")).strip()[:180] or None
     plate_number = re.sub(r"\s+", " ", str(data.get("plate_number", "")).strip().upper())[:20] or None
     vin = str(data.get("vin", "")).strip().upper() or None
     service_name = str(data.get("service_name", "")).strip()[:180]
