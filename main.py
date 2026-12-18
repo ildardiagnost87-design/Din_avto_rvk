@@ -9,8 +9,10 @@ import os
 import re
 import shutil
 import ssl
+import secrets
+import time
 import wave
-from datetime import datetime
+from datetime import datetime, date
 from difflib import SequenceMatcher
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -2533,6 +2535,363 @@ async def webhook(request: web.Request):
         return web.Response(status=400, text="bad request")
 
 
+# ========================= WEB CRM PANEL =========================
+CRM_COOKIE = "din_auto_rvk_crm"
+CRM_SESSION_TTL = 8 * 60 * 60
+
+
+def crm_e(value: Any) -> str:
+    """HTML-escape untrusted database values before rendering them in the CRM."""
+    return html.escape("—" if value is None or value == "" else str(value), quote=True)
+
+
+def crm_km(value: Any) -> str:
+    return crm_e(f"{value} км" if value is not None else "—")
+
+
+def crm_money(value: Any) -> str:
+    return crm_e(f"{value:.2f} ₽" if value is not None else "—")
+
+
+def crm_date(value: Any) -> str:
+    if value is None:
+        return "—"
+    if hasattr(value, "strftime"):
+        return value.strftime("%d.%m.%Y")
+    return str(value)
+
+
+def crm_datetime(value: Any) -> str:
+    if value is None:
+        return "—"
+    if hasattr(value, "strftime"):
+        return value.astimezone().strftime("%d.%m.%Y %H:%M") if getattr(value, "tzinfo", None) else value.strftime("%d.%m.%Y %H:%M")
+    return str(value)
+
+
+def crm_html_response(body: str, status: int = 200) -> web.Response:
+    return web.Response(
+        text=body,
+        content_type="text/html",
+        status=status,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, private",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "same-origin",
+        },
+    )
+
+
+def crm_cookie_signature(payload: str) -> str:
+    # Password rotation invalidates all existing sessions.
+    secret = (os.getenv("CRM_SESSION_SECRET") or os.getenv("CRM_PANEL_PASSWORD") or BOT_TOKEN).encode("utf-8")
+    return hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def crm_make_session() -> str:
+    expires = int(time.time()) + CRM_SESSION_TTL
+    payload = f"{expires}.{secrets.token_urlsafe(18)}"
+    return f"{payload}.{crm_cookie_signature(payload)}"
+
+
+def crm_session_valid(request: web.Request) -> bool:
+    if not os.getenv("CRM_PANEL_PASSWORD", "").strip():
+        return False
+    token = request.cookies.get(CRM_COOKIE, "")
+    try:
+        expires_text, nonce, signature = token.split(".", 2)
+        payload = f"{expires_text}.{nonce}"
+        if int(expires_text) < int(time.time()):
+            return False
+        expected = crm_cookie_signature(payload)
+        return hmac.compare_digest(signature, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def crm_layout(title: str, content: str, active: str = "") -> str:
+    nav_items = [
+        ("/crm", "Обзор", "home"),
+        ("/crm/clients", "Клиенты", "clients"),
+        ("/crm/leads", "Заявки", "leads"),
+        ("/crm/maintenance", "Следующее ТО", "maintenance"),
+    ]
+    nav = "".join(
+        f'<a class="nav-link {"active" if key == active else ""}" href="{url}">{label}</a>'
+        for url, label, key in nav_items
+    )
+    return f'''<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{crm_e(title)} — Din Auto RVK</title>
+<style>
+:root{{--bg:#f4f6f8;--card:#fff;--ink:#17212b;--muted:#667482;--line:#e4e9ee;--accent:#183b56;--accent2:#245b7a;--green:#e8f5ed;--amber:#fff3d8;--red:#fdeaea}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Arial,Helvetica,sans-serif}}
+a{{color:var(--accent2);text-decoration:none}}a:hover{{text-decoration:underline}}
+.top{{background:#102b40;color:#fff;padding:16px 22px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}}
+.brand{{font-size:19px;font-weight:700;letter-spacing:.2px}}.brand small{{display:block;color:#b8c9d5;font-size:12px;font-weight:400}}
+.nav{{display:flex;gap:8px;flex-wrap:wrap}}.nav-link{{padding:8px 12px;border-radius:8px;color:#dce7ee}}.nav-link:hover,.nav-link.active{{background:#244b66;color:#fff;text-decoration:none}}
+.wrap{{max-width:1180px;margin:26px auto;padding:0 18px 40px}}h1{{font-size:27px;margin:0 0 18px}}h2{{font-size:18px;margin:0 0 14px}}h3{{font-size:16px;margin:0 0 10px}}
+.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:16px 0 22px}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:17px;box-shadow:0 2px 8px #152b3b08}}
+.stat{{font-size:30px;font-weight:700;margin-top:4px}}.toolbar{{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:14px 0}}
+input,select,textarea{{font:inherit;padding:10px 11px;border:1px solid #cfd8df;border-radius:8px;background:#fff;color:var(--ink);max-width:100%}}
+input:focus,select:focus,textarea:focus{{outline:2px solid #b9d5e5;border-color:#6c9db8}}
+button,.btn{{display:inline-block;border:0;border-radius:8px;background:var(--accent);color:#fff;padding:10px 15px;font:inherit;cursor:pointer}}
+button:hover,.btn:hover{{background:var(--accent2);text-decoration:none}}.btn-light{{background:#eaf0f4;color:var(--ink)}}.btn-light:hover{{background:#dce6ed}}
+.search{{display:flex;gap:8px;flex:1;min-width:250px}}.search input{{flex:1;min-width:150px}}
+table{{width:100%;border-collapse:collapse;font-size:14px}}th,td{{padding:11px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}}th{{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:#f8fafb}}
+.table-wrap{{overflow-x:auto}}.pill{{display:inline-block;border-radius:20px;padding:3px 9px;font-size:12px;background:#edf1f4}}.pill.green{{background:var(--green)}}.pill.amber{{background:var(--amber)}}.pill.red{{background:var(--red)}}
+.form-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}}.form-grid label{{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--muted)}}
+.form-actions{{margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}}.section{{margin-top:18px}}.details{{white-space:pre-wrap;overflow-wrap:anywhere}}
+.login{{max-width:420px;margin:8vh auto;padding:22px}}.login input{{width:100%;margin:8px 0 14px}}.notice{{padding:12px 14px;border-radius:9px;background:#eef5fa;margin:12px 0}}.empty{{padding:22px;text-align:center;color:var(--muted)}}
+@media(max-width:650px){{.wrap{{padding:0 12px 26px;margin:17px auto}}h1{{font-size:23px}}th,td{{padding:9px 7px}}.stat{{font-size:25px}}}}
+</style></head><body>
+<header class="top"><div class="brand">DIN AUTO RVK<small>CRM · управление автосервисом</small></div><nav class="nav">{nav}<a class="nav-link" href="/crm/logout">Выйти</a></nav></header>
+<main class="wrap">{content}</main></body></html>'''
+
+
+def crm_login_page(error: str = "") -> str:
+    if not os.getenv("CRM_PANEL_PASSWORD", "").strip():
+        message = '<div class="notice">Панель ещё не настроена. Добавьте в Railway переменную <b>CRM_PANEL_PASSWORD</b> с надёжным паролем, затем перезапустите сервис.</div>'
+        form = ""
+    else:
+        message = f'<div class="notice" style="background:#fdeaea">{crm_e(error)}</div>' if error else ""
+        form = '<form method="post" action="/crm/login"><label for="password">Пароль доступа</label><input id="password" name="password" type="password" autocomplete="current-password" required><button type="submit">Войти в CRM</button></form>'
+    return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Вход — Din Auto RVK</title>
+<style>body{{margin:0;background:#f1f4f6;color:#17212b;font:16px Arial,sans-serif}}.login{{max-width:420px;margin:9vh auto;background:#fff;padding:28px;border-radius:15px;box-shadow:0 8px 30px #102b4015}}h1{{margin:0 0 5px}}p{{color:#667482}}label{{display:block;margin-top:18px;color:#667482}}input{{width:100%;padding:12px;border:1px solid #ccd6de;border-radius:8px;box-sizing:border-box;margin:7px 0 16px;font-size:16px}}button{{padding:12px 18px;background:#183b56;color:#fff;border:0;border-radius:8px;font-size:16px;cursor:pointer}}.notice{{padding:12px;background:#eef5fa;border-radius:8px;line-height:1.5}}</style></head>
+<body><main class="login"><h1>DIN AUTO RVK</h1><p>Вход в панель управления автосервисом</p>{message}{form}</main></body></html>'''
+
+
+async def crm_require_auth(request: web.Request) -> web.Response | None:
+    if not crm_session_valid(request):
+        raise web.HTTPFound("/crm/login")
+    if pool is None:
+        return crm_html_response(crm_layout("CRM недоступна", '<div class="card">Нет подключения к PostgreSQL. Проверьте DATABASE_URL в Railway.</div>'), status=503)
+    return None
+
+
+async def crm_login(request: web.Request) -> web.Response:
+    if request.method == "GET":
+        if crm_session_valid(request):
+            raise web.HTTPFound("/crm")
+        return crm_html_response(crm_login_page())
+    data = await request.post()
+    configured = os.getenv("CRM_PANEL_PASSWORD", "").strip()
+    supplied = str(data.get("password", ""))
+    if not configured:
+        return crm_html_response(crm_login_page(), status=503)
+    if not hmac.compare_digest(supplied.encode("utf-8"), configured.encode("utf-8")):
+        await asyncio.sleep(0.6)
+        return crm_html_response(crm_login_page("Неверный пароль. Попробуйте ещё раз."), status=401)
+    response = web.HTTPSeeOther("/crm")
+    response.set_cookie(CRM_COOKIE, crm_make_session(), max_age=CRM_SESSION_TTL,
+                        httponly=True, secure=True, samesite="Strict", path="/crm")
+    raise response
+
+
+async def crm_logout(request: web.Request) -> web.Response:
+    response = web.HTTPSeeOther("/crm/login")
+    response.del_cookie(CRM_COOKIE, path="/crm", secure=True, httponly=True, samesite="Strict")
+    raise response
+
+
+async def crm_dashboard(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    async with pool.acquire() as c:
+        customers_count = await c.fetchval("SELECT COUNT(*) FROM customers")
+        vehicles_count = await c.fetchval("SELECT COUNT(*) FROM vehicles")
+        leads_count = await c.fetchval("SELECT COUNT(*) FROM leads")
+        new_count = await c.fetchval("SELECT COUNT(*) FROM leads WHERE status IN ('new','incomplete')")
+        work_count = await c.fetchval("SELECT COUNT(*) FROM work_orders")
+        upcoming_count = await c.fetchval("SELECT COUNT(*) FROM vehicles WHERE next_service_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 30")
+        recent = await c.fetch("""SELECT l.id,l.platform,l.status,l.complaint,l.service_name,l.created_at,c.id customer_id,c.name,c.phone
+            FROM leads l JOIN customers c ON c.id=l.customer_id ORDER BY l.created_at DESC LIMIT 8""")
+        upcoming = await c.fetch("""SELECT v.id,v.make_model,v.next_service_date,c.id customer_id,c.name,c.phone
+            FROM vehicles v JOIN customers c ON c.id=v.customer_id
+            WHERE v.next_service_date IS NOT NULL ORDER BY v.next_service_date ASC LIMIT 8""")
+    stats = "".join(f'<div class="card"><div class="muted">{label}</div><div class="stat">{value or 0}</div></div>' for label, value in [
+        ("Клиенты", customers_count), ("Автомобили", vehicles_count), ("Заявки", leads_count),
+        ("Новые заявки", new_count), ("Выполненные работы", work_count), ("ТО в ближайшие 30 дней", upcoming_count)])
+    if recent:
+        rows = "".join(
+            f'<tr><td><a href="/crm/client/{r["customer_id"]}">#{r["id"]}</a></td><td>{crm_e(r["name"])}</td>'
+            f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["service_name"] or r["complaint"])}</td>'
+            f'<td>{crm_e(r["platform"])}</td><td>{crm_datetime(r["created_at"])}</td><td>{crm_e(r["status"])}</td></tr>' for r in recent)
+        recent_html = f'<div class="table-wrap"><table><thead><tr><th>Заявка</th><th>Клиент</th><th>Телефон</th><th>Обращение</th><th>Канал</th><th>Дата</th><th>Статус</th></tr></thead><tbody>{rows}</tbody></table></div>'
+    else:
+        recent_html = '<div class="empty">Заявок пока нет.</div>'
+    if upcoming:
+        rows = "".join(
+            f'<tr><td><a href="/crm/client/{r["customer_id"]}">{crm_e(r["name"])}</a></td><td>{crm_e(r["phone"])}</td>'
+            f'<td>{crm_e(r["make_model"])}</td><td>{crm_date(r["next_service_date"])}</td></tr>' for r in upcoming)
+        upcoming_html = f'<div class="table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Следующее ТО</th></tr></thead><tbody>{rows}</tbody></table></div>'
+    else:
+        upcoming_html = '<div class="empty">Даты следующего ТО пока не указаны.</div>'
+    content = f'''<h1>Обзор автосервиса</h1><form class="toolbar" method="get" action="/crm/clients"><div class="search"><input name="q" placeholder="Найти клиента по имени, телефону или автомобилю"><button>Найти клиента</button></div></form>
+    <section class="grid">{stats}</section><section class="card section"><h2>Последние заявки</h2>{recent_html}<div class="form-actions"><a class="btn btn-light" href="/crm/leads">Все заявки</a></div></section>
+    <section class="card section"><h2>Ближайшее обслуживание</h2>{upcoming_html}<div class="form-actions"><a class="btn btn-light" href="/crm/maintenance">Все даты ТО</a></div></section>'''
+    return crm_html_response(crm_layout("Обзор", content, "home"))
+
+
+async def crm_clients(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    q = (request.query.get("q") or "").strip()[:100]
+    pattern = f"%{q}%"
+    async with pool.acquire() as c:
+        rows = await c.fetch("""SELECT c.id,c.name,c.phone,c.updated_at,v.make_model,v.mileage_km,v.status,v.next_service_date
+            FROM customers c LEFT JOIN LATERAL
+            (SELECT make_model,mileage_km,status,next_service_date FROM vehicles WHERE customer_id=c.id ORDER BY id DESC LIMIT 1) v ON TRUE
+            WHERE ($1='' OR COALESCE(c.name,'') ILIKE $2 OR COALESCE(c.phone,'') ILIKE $2
+              OR COALESCE(c.phone_normalized,'') ILIKE $2 OR COALESCE(v.make_model,'') ILIKE $2)
+            ORDER BY c.updated_at DESC LIMIT 200""", q, pattern)
+    rows_html = "".join(
+        f'<tr><td><a href="/crm/client/{r["id"]}">#{r["id"]} · {crm_e(r["name"])}</a></td>'
+        f'<td>{crm_e(r["phone"])}</td><td>{crm_e(r["make_model"])}</td>'
+        f'<td>{crm_km(r["mileage_km"])}</td>'
+        f'<td>{crm_e(r["status"])}</td><td>{crm_date(r["next_service_date"])}</td><td>{crm_datetime(r["updated_at"])}</td></tr>' for r in rows)
+    if not rows:
+        rows_html = '<tr><td colspan="7" class="empty">Клиенты не найдены.</td></tr>'
+    content = f'''<h1>Клиенты</h1><div class="toolbar"><form class="search" method="get" action="/crm/clients"><input name="q" value="{crm_e(q if q else "")}" placeholder="Имя, телефон или автомобиль"><button>Поиск</button></form><span class="muted">Показано: {len(rows)} (максимум 200)</span></div>
+    <div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Статус авто</th><th>Следующее ТО</th><th>Обновлён</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
+    return crm_html_response(crm_layout("Клиенты", content, "clients"))
+
+
+async def crm_client_card(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    try:
+        customer_id = int(request.match_info["customer_id"])
+    except (ValueError, KeyError):
+        raise web.HTTPNotFound()
+    async with pool.acquire() as c:
+        customer = await c.fetchrow("SELECT id,name,phone,created_at,updated_at FROM customers WHERE id=$1", customer_id)
+        if not customer:
+            raise web.HTTPNotFound()
+        vehicles = await c.fetch("SELECT id,make_model,vin,mileage_km,status,next_service_date,created_at FROM vehicles WHERE customer_id=$1 ORDER BY id DESC", customer_id)
+        channels = await c.fetch("SELECT platform,username,platform_user_id FROM customer_channels WHERE customer_id=$1 ORDER BY id", customer_id)
+        leads_rows = await c.fetch("SELECT id,platform,details,complaint,service_name,request_type,status,appointment_date,requested_appointment,created_at FROM leads WHERE customer_id=$1 ORDER BY created_at DESC LIMIT 50", customer_id)
+        work_rows = await c.fetch("SELECT w.id,w.work_description,w.amount,w.status,w.next_service_date,w.created_at,v.make_model FROM work_orders w LEFT JOIN vehicles v ON v.id=w.vehicle_id WHERE w.customer_id=$1 ORDER BY w.created_at DESC LIMIT 100", customer_id)
+    vehicle_html = "".join(
+        f'<tr><td>{crm_e(v["make_model"])}</td><td>{crm_e(v["vin"])}</td><td>{crm_e(str(v["mileage_km"]) + " км" if v["mileage_km"] is not None else "—")}</td>'
+        f'<td>{crm_e(v["status"])}</td><td>{crm_date(v["next_service_date"])}</td></tr>' for v in vehicles)
+    if not vehicle_html:
+        vehicle_html = '<tr><td colspan="5" class="empty">Автомобили пока не сохранены.</td></tr>'
+    work_html = "".join(
+        f'<tr><td>{crm_datetime(w["created_at"])}</td><td>{crm_e(w["make_model"])}</td><td>{crm_e(w["work_description"])}</td>'
+        f'<td>{crm_money(w["amount"])}</td><td>{crm_e(w["status"])}</td><td>{crm_date(w["next_service_date"])}</td></tr>' for w in work_rows)
+    if not work_html:
+        work_html = '<tr><td colspan="6" class="empty">Выполненные работы пока не внесены.</td></tr>'
+    lead_html = "".join(
+        f'<tr><td>#{l["id"]}</td><td>{crm_datetime(l["created_at"])}</td><td>{crm_e(l["platform"])}</td>'
+        f'<td>{crm_e(l["service_name"] or l["complaint"] or l["details"][:280])}</td><td>{crm_e(l["status"])}</td>'
+        f'<td>{crm_e(l["appointment_date"] or l["requested_appointment"])}</td></tr>' for l in leads_rows)
+    if not lead_html:
+        lead_html = '<tr><td colspan="6" class="empty">Обращений пока нет.</td></tr>'
+    channels_text = " · ".join(f'{crm_e(ch["platform"])}: {crm_e("@" + ch["username"] if ch["username"] else ch["platform_user_id"])}' for ch in channels) or "не указаны"
+    vehicle_options = '<option value="">Автомобиль не выбран</option>' + "".join(f'<option value="{v["id"]}">{crm_e(v["make_model"] or "Автомобиль без названия")} (ID {v["id"]})</option>' for v in vehicles)
+    content = f'''<div class="toolbar"><div><h1>{crm_e(customer["name"] or "Клиент")} <span class="muted">#{customer_id}</span></h1><div class="muted">Создан: {crm_datetime(customer["created_at"])} · Обновлён: {crm_datetime(customer["updated_at"])}</div></div><a class="btn btn-light" href="/crm/clients">← К списку клиентов</a></div>
+    <section class="grid"><div class="card"><div class="muted">Телефон</div><div style="font-size:21px;font-weight:700">{crm_e(customer["phone"])}</div></div><div class="card"><div class="muted">Каналы связи</div><div>{channels_text}</div></div><div class="card"><div class="muted">Автомобилей</div><div class="stat">{len(vehicles)}</div></div><div class="card"><div class="muted">Обращений</div><div class="stat">{len(leads_rows)}</div></div></section>
+    <section class="card section"><h2>Автомобили</h2><div class="table-wrap"><table><thead><tr><th>Марка и модель</th><th>VIN</th><th>Пробег</th><th>Статус</th><th>Следующее ТО</th></tr></thead><tbody>{vehicle_html}</tbody></table></div></section>
+    <section class="card section"><h2>Добавить выполненную работу</h2><form method="post" action="/crm/client/{customer_id}/work"><div class="form-grid"><label>Автомобиль<select name="vehicle_id">{vehicle_options}</select></label><label>Выполненная работа<input name="work_description" maxlength="1000" required placeholder="Например, замена масла"></label><label>Стоимость, ₽<input name="amount" inputmode="decimal" placeholder="Например, 4500"></label><label>Статус<select name="status"><option>выполнено</option><option>в работе</option><option>ожидает</option><option>отменено</option></select></label><label>Следующее ТО<input name="next_service_date" type="date"></label></div><div class="form-actions"><button type="submit">Сохранить работу</button><span class="muted">Запись попадёт в историю клиента.</span></div></form></section>
+    <section class="card section"><h2>История выполненных работ</h2><div class="table-wrap"><table><thead><tr><th>Дата</th><th>Автомобиль</th><th>Работа</th><th>Стоимость</th><th>Статус</th><th>Следующее ТО</th></tr></thead><tbody>{work_html}</tbody></table></div></section>
+    <section class="card section"><h2>История обращений и заявок</h2><div class="table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Канал</th><th>Жалоба / услуга</th><th>Статус</th><th>Дата записи</th></tr></thead><tbody>{lead_html}</tbody></table></div></section>'''
+    return crm_html_response(crm_layout(f"Клиент {customer_id}", content, "clients"))
+
+
+async def crm_add_work(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    customer_id = int(request.match_info["customer_id"])
+    data = await request.post()
+    description = str(data.get("work_description", "")).strip()[:1000]
+    if not description:
+        raise web.HTTPBadRequest(text="Не указано описание работы")
+    amount_text = str(data.get("amount", "")).strip().replace(" ", "").replace(",", ".")
+    amount = None
+    if amount_text:
+        try:
+            amount = round(float(amount_text), 2)
+            if amount < 0 or amount > 9999999999:
+                raise ValueError
+        except ValueError:
+            raise web.HTTPBadRequest(text="Некорректная стоимость")
+    status = str(data.get("status", "выполнено")).strip()[:80] or "выполнено"
+    next_date_text = str(data.get("next_service_date", "")).strip()
+    next_date = None
+    if next_date_text:
+        try:
+            next_date = date.fromisoformat(next_date_text)
+        except ValueError:
+            raise web.HTTPBadRequest(text="Некорректная дата следующего ТО")
+    vehicle_text = str(data.get("vehicle_id", "")).strip()
+    async with pool.acquire() as c:
+        customer_exists = await c.fetchval("SELECT EXISTS(SELECT 1 FROM customers WHERE id=$1)", customer_id)
+        if not customer_exists:
+            raise web.HTTPNotFound()
+        vehicle_id = None
+        if vehicle_text:
+            try:
+                requested_vehicle_id = int(vehicle_text)
+            except ValueError:
+                raise web.HTTPBadRequest(text="Некорректный автомобиль")
+            vehicle_id = await c.fetchval("SELECT id FROM vehicles WHERE id=$1 AND customer_id=$2", requested_vehicle_id, customer_id)
+            if not vehicle_id:
+                raise web.HTTPBadRequest(text="Автомобиль не принадлежит этому клиенту")
+        else:
+            vehicle_id = await c.fetchval("SELECT id FROM vehicles WHERE customer_id=$1 ORDER BY id DESC LIMIT 1", customer_id)
+        await c.execute("""INSERT INTO work_orders(customer_id,vehicle_id,work_description,amount,status,next_service_date)
+            VALUES($1,$2,$3,$4,$5,$6)""", customer_id, vehicle_id, description, amount, status, next_date)
+        if vehicle_id:
+            await c.execute("""UPDATE vehicles SET status=$1,next_service_date=COALESCE($2,next_service_date),updated_at=NOW() WHERE id=$3""", status, next_date, vehicle_id)
+        await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
+    raise web.HTTPSeeOther(f"/crm/client/{customer_id}")
+
+
+async def crm_leads(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    async with pool.acquire() as c:
+        rows = await c.fetch("""SELECT l.id,l.platform,l.details,l.complaint,l.service_name,l.status,l.appointment_date,l.requested_appointment,l.created_at,c.id customer_id,c.name,c.phone
+            FROM leads l JOIN customers c ON c.id=l.customer_id ORDER BY l.created_at DESC LIMIT 300""")
+    rows_html = "".join(
+        f'<tr><td>#{r["id"]}</td><td>{crm_datetime(r["created_at"])}</td><td><a href="/crm/client/{r["customer_id"]}">{crm_e(r["name"])}</a><br>{crm_e(r["phone"])}</td>'
+        f'<td>{crm_e(r["platform"])}</td><td>{crm_e(r["service_name"] or r["complaint"] or r["details"][:300])}</td>'
+        f'<td><span class="pill {"green" if r["status"] == "confirmed" else "amber" if r["status"] in ("new", "incomplete") else ""}">{crm_e(r["status"])}</span></td>'
+        f'<td>{crm_e(r["appointment_date"] or r["requested_appointment"])}</td></tr>' for r in rows)
+    if not rows_html:
+        rows_html = '<tr><td colspan="7" class="empty">Заявок пока нет.</td></tr>'
+    content = f'''<h1>Заявки</h1><p class="muted">Последние 300 обращений из Telegram, MAX и подключённых каналов.</p><div class="card table-wrap"><table><thead><tr><th>№</th><th>Дата</th><th>Клиент</th><th>Канал</th><th>Обращение</th><th>Статус</th><th>Время</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
+    return crm_html_response(crm_layout("Заявки", content, "leads"))
+
+
+async def crm_maintenance(request: web.Request) -> web.Response:
+    denied = await crm_require_auth(request)
+    if denied:
+        return denied
+    async with pool.acquire() as c:
+        rows = await c.fetch("""SELECT v.id,v.make_model,v.mileage_km,v.next_service_date,v.status,c.id customer_id,c.name,c.phone
+            FROM vehicles v JOIN customers c ON c.id=v.customer_id WHERE v.next_service_date IS NOT NULL
+            ORDER BY v.next_service_date ASC LIMIT 300""")
+    rows_html = "".join(
+        f'<tr><td><a href="/crm/client/{r["customer_id"]}">{crm_e(r["name"])}</a></td><td>{crm_e(r["phone"])}</td>'
+        f'<td>{crm_e(r["make_model"])}</td><td>{crm_e(str(r["mileage_km"]) + " км" if r["mileage_km"] is not None else "—")}</td>'
+        f'<td>{crm_date(r["next_service_date"])}</td><td>{crm_e(r["status"])}</td></tr>' for r in rows)
+    if not rows_html:
+        rows_html = '<tr><td colspan="6" class="empty">Даты следующего ТО пока не указаны.</td></tr>'
+    content = f'''<h1>Следующее ТО</h1><p class="muted">Список автомобилей с сохранённой датой следующего обслуживания. Ближайшие даты расположены первыми.</p><div class="card table-wrap"><table><thead><tr><th>Клиент</th><th>Телефон</th><th>Автомобиль</th><th>Пробег</th><th>Дата ТО</th><th>Статус</th></tr></thead><tbody>{rows_html}</tbody></table></div>'''
+    return crm_html_response(crm_layout("Следующее ТО", content, "maintenance"))
+
+# ======================= END WEB CRM PANEL =======================
+
+
 async def health(request: web.Request):
     return web.json_response({"status": "ok", "service": "Din Auto RVK", "database": pool is not None})
 
@@ -2587,6 +2946,16 @@ async def cleanup(app: web.Application):
 def create_app():
     app = web.Application(client_max_size=2 * 1024 * 1024)
     app.router.add_get("/", health)
+    app.router.add_get("/crm", crm_dashboard)
+    app.router.add_get("/crm/", crm_dashboard)
+    app.router.add_get("/crm/login", crm_login)
+    app.router.add_post("/crm/login", crm_login)
+    app.router.add_get("/crm/logout", crm_logout)
+    app.router.add_get("/crm/clients", crm_clients)
+    app.router.add_get("/crm/client/{customer_id:[0-9]+}", crm_client_card)
+    app.router.add_post("/crm/client/{customer_id:[0-9]+}/work", crm_add_work)
+    app.router.add_get("/crm/leads", crm_leads)
+    app.router.add_get("/crm/maintenance", crm_maintenance)
     app.router.add_get("/health", health)
     app.router.add_post(MAX_WEBHOOK_PATH, webhook)
     app.on_startup.append(startup)
