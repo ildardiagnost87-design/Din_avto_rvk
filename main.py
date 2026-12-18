@@ -950,9 +950,10 @@ async def add_work(message: Message):
         vehicle_id = vehicle["id"] if vehicle else None
         await c.execute("""INSERT INTO work_orders(customer_id,vehicle_id,work_description,amount,status,next_service_date)
           VALUES($1,$2,$3,$4,$5,$6)""", customer["id"], vehicle_id, description, amount, status, next_date)
-        if vehicle_id:
-            await c.execute("UPDATE vehicles SET status=$1, next_service_date=$2, updated_at=NOW() WHERE id=$3",
-                            status, next_date, vehicle_id)
+        if vehicle_id and next_date:
+            # Статус автомобиля управляется отдельно в CRM; запись о работе его не перезаписывает.
+            await c.execute("UPDATE vehicles SET next_service_date=COALESCE($1,next_service_date), updated_at=NOW() WHERE id=$2",
+                            next_date, vehicle_id)
     amount_text = f"\nСтоимость: {amount:.2f} руб." if amount is not None else ""
     date_text = f"\nСледующее ТО: {next_date.strftime('%d.%m.%Y')}" if next_date else ""
     await message.answer(f"Запись о работе добавлена в историю клиента.{amount_text}\nСтатус: {status}{date_text}")
@@ -2858,6 +2859,27 @@ async def crm_clients(request: web.Request) -> web.Response:
     return crm_html_response(crm_layout("Клиенты", content, "clients"))
 
 
+CRM_VEHICLE_STATUSES = (
+    "🟡 Записано",
+    "🔵 Принято",
+    "🟠 На диагностике",
+    "🔧 В ремонте",
+    "🟣 Ожидает запчасти",
+    "🟢 Готов",
+    "⚪ Выдан",
+)
+
+
+def crm_vehicle_status_select(name: str = "status", selected: str | None = None) -> str:
+    """Render the fixed vehicle-workflow status selector."""
+    current = selected if selected in CRM_VEHICLE_STATUSES else CRM_VEHICLE_STATUSES[0]
+    options = "".join(
+        f'<option value="{crm_e(value)}"{" selected" if value == current else ""}>{crm_e(value)}</option>'
+        for value in CRM_VEHICLE_STATUSES
+    )
+    return f'<select name="{crm_e(name)}" required>{options}</select>'
+
+
 async def crm_client_card(request: web.Request) -> web.Response:
     denied = await crm_require_auth(request)
     if denied:
@@ -2970,6 +2992,7 @@ async def crm_booking_start(request: web.Request) -> web.Response:
           <label>Государственный номер<input name="plate_number" maxlength="20" placeholder="Например, А123ВС 102"></label>
           <label>VIN (необязательно)<input name="vin" maxlength="17" placeholder="17 символов"></label>
           <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" placeholder="Например, 125000"></label>
+          <label>Статус автомобиля{crm_vehicle_status_select("vehicle_status")}</label>
           <label>Дата и время визита *<input name="appointment_datetime" type="datetime-local" required></label>
           <label>Вид работ / услуга *<input name="service_name" maxlength="180" required placeholder="Например, диагностика двигателя"></label>
         </div>
@@ -3008,8 +3031,11 @@ async def crm_create_manual_booking(request: web.Request) -> web.Response:
     complaint = str(data.get("complaint", "")).strip()[:4000] or None
     appointment_raw = str(data.get("appointment_datetime", "")).strip()
     mileage_raw = str(data.get("mileage_km", "")).strip()
+    vehicle_status = str(data.get("vehicle_status", CRM_VEHICLE_STATUSES[0])).strip()
     back_url = "/crm/booking"
 
+    if vehicle_status not in CRM_VEHICLE_STATUSES:
+        return crm_form_error("Запись не создана", "Выберите статус автомобиля из списка.", back_url)
     if not name:
         return crm_form_error("Запись не создана", "Укажите имя владельца автомобиля.", back_url)
     if not phone:
@@ -3082,15 +3108,15 @@ async def crm_create_manual_booking(request: web.Request) -> web.Response:
                         await c.execute(
                             """UPDATE vehicles SET make_model=COALESCE($1,make_model),
                                vin=COALESCE($2,vin), mileage_km=COALESCE($3,mileage_km),
-                               plate_number=COALESCE($4,plate_number), updated_at=NOW() WHERE id=$5""",
-                            make_model, vin, mileage, plate_number, vehicle_id,
+                               plate_number=COALESCE($4,plate_number), status=$5, updated_at=NOW() WHERE id=$6""",
+                            make_model, vin, mileage, plate_number, vehicle_status, vehicle_id,
                         )
                         vehicle_name = existing_vehicle["make_model"] or make_model or plate_number or "не указан"
                     else:
                         vehicle_id = await c.fetchval(
-                            """INSERT INTO vehicles(customer_id,make_model,vin,mileage_km,plate_number)
-                               VALUES($1,$2,$3,$4,$5) RETURNING id""",
-                            customer_id, make_model, vin, mileage, plate_number,
+                            """INSERT INTO vehicles(customer_id,make_model,vin,mileage_km,plate_number,status)
+                               VALUES($1,$2,$3,$4,$5,$6) RETURNING id""",
+                            customer_id, make_model, vin, mileage, plate_number, vehicle_status,
                         )
                         vehicle_name = make_model or plate_number or "не указан"
 
@@ -3151,6 +3177,7 @@ async def crm_booking_page(request: web.Request) -> web.Response:
     <form method="post" action="/crm/client/{customer_id}/booking">{crm_csrf_field(request)}
     <div class="form-grid">
       <label>Автомобиль<select name="vehicle_id">{vehicle_options}</select></label>
+      <label>Статус автомобиля{crm_vehicle_status_select("vehicle_status")}</label>
       <label>Дата и время визита<input type="datetime-local" name="appointment_datetime" required></label>
       <label>Вид работ / услуга<input name="service_name" maxlength="180" required placeholder="Например, компьютерная диагностика"></label>
     </div>
@@ -3173,7 +3200,10 @@ async def crm_create_booking(request: web.Request) -> web.Response:
     service_name = str(data.get("service_name", "")).strip()[:180]
     complaint = str(data.get("complaint", "")).strip()[:4000] or None
     vehicle_text = str(data.get("vehicle_id", "")).strip()
+    vehicle_status = str(data.get("vehicle_status", CRM_VEHICLE_STATUSES[0])).strip()
     appointment_raw = str(data.get("appointment_datetime", "")).strip()
+    if vehicle_status not in CRM_VEHICLE_STATUSES:
+        return crm_form_error("Запись не создана", "Выберите статус автомобиля из списка.", f"/crm/client/{customer_id}/booking")
     if not service_name:
         return crm_form_error("Запись не создана", "Укажите вид работ или услугу.", f"/crm/client/{customer_id}/booking")
     try:
@@ -3209,6 +3239,10 @@ async def crm_create_booking(request: web.Request) -> web.Response:
                 if not vehicle:
                     return crm_form_error("Запись не создана", "Выбранный автомобиль не принадлежит этому клиенту.", f"/crm/client/{customer_id}/booking")
                 vehicle_name = vehicle["make_model"] or "не указан"
+                await c.execute(
+                    "UPDATE vehicles SET status=$1,updated_at=NOW() WHERE id=$2 AND customer_id=$3",
+                    vehicle_status, vehicle_id, customer_id,
+                )
 
             details_parts = [
                 "Прямая запись создана владельцем из веб-панели CRM.",
@@ -3276,7 +3310,7 @@ async def crm_vehicle_edit(request: web.Request) -> web.Response:
     <label>Государственный номер<input name="plate_number" maxlength="20" value="{crm_input_value(vehicle["plate_number"])}" placeholder="Например, А123ВС 102"></label>
     <label>VIN<input name="vin" maxlength="17" value="{crm_input_value(vehicle["vin"])}" placeholder="17 символов"></label>
     <label>Пробег, км<input name="mileage_km" type="number" min="0" max="2000000" step="1" value="{crm_input_value(vehicle["mileage_km"])}"></label>
-    <label>Статус автомобиля<input name="status" maxlength="80" value="{crm_input_value(vehicle["status"])}" placeholder="Например, готов к выдаче"></label>
+    <label>Статус автомобиля{crm_vehicle_status_select("status", vehicle["status"])}</label>
     <label>Следующее ТО<input name="next_service_date" type="date" value="{crm_date_input(vehicle["next_service_date"])}"></label></div>
     <div class="form-actions"><button type="submit">Сохранить изменения</button><a class="btn btn-light" href="/crm/client/{customer_id}">Отмена</a></div></form>
     {crm_delete_form(request, f"/crm/client/{customer_id}/vehicle/{vehicle_id}/delete", "Удалить этот автомобиль? История выполненных работ сохранится, но автомобиль будет отвязан.")}</section>'''
@@ -3296,7 +3330,9 @@ async def crm_update_vehicle(request: web.Request) -> web.Response:
     vin = str(data.get("vin", "")).strip().upper() or None
     plate_number = re.sub(r"\s+", " ", str(data.get("plate_number", "")).strip().upper())[:20] or None
     mileage_text = str(data.get("mileage_km", "")).strip()
-    status = str(data.get("status", "")).strip()[:80] or "не указан"
+    status = str(data.get("status", "")).strip()
+    if status not in CRM_VEHICLE_STATUSES:
+        return crm_form_error("Автомобиль не сохранён", "Выберите статус автомобиля из списка.", f"/crm/client/{customer_id}/vehicle/{vehicle_id}/edit")
     try:
         mileage = int(mileage_text) if mileage_text else None
         if mileage is not None and not 0 <= mileage <= 2_000_000:
@@ -3449,7 +3485,7 @@ async def crm_update_work(request: web.Request) -> web.Response:
                     return crm_form_error("Работа не сохранена", "Выбранный автомобиль не принадлежит этому клиенту.", f"/crm/work/{work_id}/edit")
             await c.execute("UPDATE work_orders SET vehicle_id=$1,work_description=$2,amount=$3,status=$4,next_service_date=$5 WHERE id=$6", vehicle_id, description, amount, status, next_date, work_id)
             if vehicle_id:
-                await c.execute("UPDATE vehicles SET status=$1,next_service_date=$2,updated_at=NOW() WHERE id=$3", status, next_date, vehicle_id)
+                await c.execute("UPDATE vehicles SET next_service_date=$1,updated_at=NOW() WHERE id=$2", next_date, vehicle_id)
             await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
     raise web.HTTPSeeOther(f"/crm/client/{customer_id}?saved=1")
 
@@ -3495,8 +3531,8 @@ async def crm_add_work(request: web.Request) -> web.Response:
             vehicle_id = await c.fetchval("SELECT id FROM vehicles WHERE customer_id=$1 ORDER BY id DESC LIMIT 1", customer_id)
         await c.execute("""INSERT INTO work_orders(customer_id,vehicle_id,work_description,amount,status,next_service_date)
             VALUES($1,$2,$3,$4,$5,$6)""", customer_id, vehicle_id, description, amount, status, next_date)
-        if vehicle_id:
-            await c.execute("""UPDATE vehicles SET status=$1,next_service_date=COALESCE($2,next_service_date),updated_at=NOW() WHERE id=$3""", status, next_date, vehicle_id)
+        if vehicle_id and next_date:
+            await c.execute("""UPDATE vehicles SET next_service_date=COALESCE($1,next_service_date),updated_at=NOW() WHERE id=$2""", next_date, vehicle_id)
         await c.execute("UPDATE customers SET updated_at=NOW() WHERE id=$1", customer_id)
     raise web.HTTPSeeOther(f"/crm/client/{customer_id}")
 
